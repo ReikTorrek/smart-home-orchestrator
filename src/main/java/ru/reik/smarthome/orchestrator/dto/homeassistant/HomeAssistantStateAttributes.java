@@ -45,4 +45,8 @@ public record HomeAssistantStateAttributes(
         public HomeAssistantStateAttributes {
                 effectList = effectList == null ? List.of() : effectList;
         }
+
+        public Integer brightnessPercent() {
+                return brightness == null ? null : (int) Math.round(brightness * 100.0 / 255.0);
+        }
 }

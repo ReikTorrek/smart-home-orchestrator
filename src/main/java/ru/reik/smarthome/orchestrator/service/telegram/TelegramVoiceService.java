@@ -23,7 +23,7 @@ public class TelegramVoiceService {
     @SuppressWarnings("unchecked")
     public String handleMessage(Map<String, Object> message) {
         Map<String, Object> voice = (Map<String, Object>) message.get("voice");
-        String mime = voice.get("mime_type").toString();
+        String mime = voice.get("mime_type") instanceof String type && !type.isBlank() ? type : "audio/ogg";
         String fileId =  (String) voice.get("file_id");
 
         TelegramFileResponse fileResponse = telegramClient.getFile(fileId);

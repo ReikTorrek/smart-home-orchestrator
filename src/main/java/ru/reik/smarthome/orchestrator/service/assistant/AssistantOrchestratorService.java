@@ -3,15 +3,14 @@ package ru.reik.smarthome.orchestrator.service.assistant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClientException;
 import ru.reik.smarthome.orchestrator.dto.assistant.*;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationKey;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationTurn;
-import ru.reik.smarthome.orchestrator.dto.llm.LlmExecutionResult;
 import ru.reik.smarthome.orchestrator.service.assistant.client.AssistantRequestHandler;
 import ru.reik.smarthome.orchestrator.service.assistant.client.AssistantRequestHandlerRegistry;
 import ru.reik.smarthome.orchestrator.service.llm.LlmExecutionResultMapper;
-import ru.reik.smarthome.orchestrator.service.llm.context.InMemoryLlmConversationStore;
-import tools.jackson.databind.ObjectMapper;
+import ru.reik.smarthome.orchestrator.service.llm.context.LlmConversationStore;
 
 import java.util.stream.Collectors;
 
@@ -20,109 +19,84 @@ public class AssistantOrchestratorService {
     private static final Logger log = LoggerFactory.getLogger(AssistantOrchestratorService.class);
 
     private final AssistantActionExecutor assistantActionExecutor;
-    private final AssistantRequestHandlerRegistry  assistantRequestHandlerRegistry;
-    private final ObjectMapper objectMapper;
-    private final LlmExecutionResultMapper  executionResultMapper;
-    private final InMemoryLlmConversationStore  conversationStore;
+    private final AssistantRequestHandlerRegistry assistantRequestHandlerRegistry;
+    private final LlmExecutionResultMapper executionResultMapper;
+    private final LlmConversationStore conversationStore;
 
     public AssistantOrchestratorService(
             AssistantActionExecutor assistantActionExecutor,
             AssistantRequestHandlerRegistry assistantRequestHandlerRegistry,
-            ObjectMapper objectMapper,
             LlmExecutionResultMapper executionResultMapper,
-            InMemoryLlmConversationStore conversationStore
+            LlmConversationStore conversationStore
     ) {
         this.assistantActionExecutor = assistantActionExecutor;
         this.assistantRequestHandlerRegistry = assistantRequestHandlerRegistry;
-        this.objectMapper = objectMapper;
         this.executionResultMapper = executionResultMapper;
         this.conversationStore = conversationStore;
     }
 
     public AssistantResponse handle(AssistantRequest request) {
-        AssistantRequestHandler handler = assistantRequestHandlerRegistry.get(request.clientType());
-        AssistantHandlerResult result = handler.handle(request);
-
+        AssistantHandlerResult result;
         try {
-            ActionExecutionReport report = assistantActionExecutor.executeAll(result.response().actions());
-
-            AssistantHandlerResult resultResponse = buildResultResponse(report, result);
-            saveConversationTurn(request, resultResponse, report);
-
-            return resultResponse.response();
-        } catch (IllegalArgumentException exception) {
-            return AssistantResponse.text(exception.getMessage());
-        } catch (Exception exception) {
-            log.error("Assistant action execution failed", exception);
-
-            return AssistantResponse.text("Не удалось выполнить действие в Home Assistant.");
+            AssistantRequestHandler handler = assistantRequestHandlerRegistry.get(request.clientType());
+            result = handler.handle(request);
+        } catch (RestClientException exception) {
+            log.warn("Home Assistant request failed before execution", exception);
+            return AssistantResponse.text("Не удалось получить данные из Home Assistant.");
+        } catch (RuntimeException exception) {
+            log.error("Assistant request failed before execution", exception);
+            return AssistantResponse.text("Не удалось подготовить ответ на команду.");
         }
+
+        ActionExecutionReport report = assistantActionExecutor.executeAll(result.response().actions());
+        AssistantResponse response = buildResultResponse(request.clientType(), report, result.response());
+        if (result.policy() == ConversationPolicy.SAVE) {
+            try {
+                AssistantResponse recorded = AssistantResponse.withActions(response.answer(), result.response().actions());
+                saveConversationTurn(request, recorded, report);
+            } catch (RuntimeException exception) {
+                log.warn("Failed to save assistant conversation turn", exception);
+            }
+        }
+        return response;
     }
 
     private void saveConversationTurn(
             AssistantRequest request,
-            AssistantHandlerResult resultResponse,
+            AssistantResponse response,
             ActionExecutionReport report
     ) {
-        if (resultResponse.policy() == ConversationPolicy.SKIP) {
-            return;
-        }
-
         LlmConversationKey llmConversationKey = new LlmConversationKey(request.clientType(), request.conversationId());
-        String responseJson = objectMapper.writeValueAsString(resultResponse.response());
-
-        LlmExecutionResult executionResult = executionResultMapper.map(report);
-        String executionResultJson = objectMapper.writeValueAsString(executionResult);
-
         conversationStore.append(
                 llmConversationKey,
                 new LlmConversationTurn(
                         request.text(),
-                        responseJson,
-                        executionResultJson
-                ))
-        ;
+                        response,
+                        executionResultMapper.map(report)
+                ));
     }
 
-    private AssistantHandlerResult buildResultResponse(ActionExecutionReport report, AssistantHandlerResult result) {
+    private AssistantResponse buildResultResponse(
+            AssistantClientType clientType, ActionExecutionReport report, AssistantResponse plan
+    ) {
+        if (report.results().isEmpty()) {
+            return plan;
+        }
         if (report.isSuccessful()) {
-            return result;
+            String answer = report.results().size() == 1
+                    ? "Home Assistant принял команду."
+                    : "Home Assistant принял команд: %d.".formatted(report.successCount());
+            if (clientType == AssistantClientType.TELEGRAM && report.results().size() == 1) {
+                var action = report.results().getFirst().payload();
+                answer += "\n%s → %s".formatted(action.entityId(), action.actionCode());
+            }
+            return AssistantResponse.withActions(answer, plan.actions());
         }
-
-        if (!report.hasSuccesses()) {
-            AssistantResponse response = AssistantResponse.text(buildFailureMessage(report, result.response()));
-
-            return new AssistantHandlerResult(response, result.policy());
-        }
-
-        AssistantResponse response = AssistantResponse.text(buildPartialSuccessMessage(report, result.response()));
-
-        return new AssistantHandlerResult(response, result.policy());
-    }
-
-    private String buildFailureMessage(ActionExecutionReport report, AssistantResponse response) {
-        return """
-                Ответ: %s
-                Не удалось выполнить действия:
+        return AssistantResponse.text("""
+                Home Assistant принял команд: %d.
+                Приём не подтверждён для команд: %d.
                 %s
-                """.formatted(response.answer(), formatFailures(report));
-    }
-
-    private String buildPartialSuccessMessage(ActionExecutionReport report, AssistantResponse response) {
-        return """
-                %s
-
-                Выполнено действий: %d.
-                Не удалось выполнить: %d.
-
-                Ошибки:
-                %s
-                """.formatted(
-                response.answer(),
-                report.successCount(),
-                report.failureCount(),
-                formatFailures(report)
-        );
+                """.formatted(report.successCount(), report.failureCount(), formatFailures(report)).strip());
     }
 
     private String formatFailures(ActionExecutionReport report) {

@@ -47,6 +47,15 @@ public class HttpClientConfig {
     }
 
     @Bean
+    @Qualifier("homeAssistantTemplateRestClient")
+    public RestClient homeAssistantTemplateRestClient(@Qualifier("homeAssistantClient") RestClient homeAssistantClient) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofSeconds(3));
+        factory.setReadTimeout(Duration.ofSeconds(5));
+        return homeAssistantClient.mutate().requestFactory(factory).build();
+    }
+
+    @Bean
     @Qualifier("llmClient")
     public RestClient llmClient(LlmProperties  llmProperties, ExternalProxyProperties proxyProperties) {
         return RestClient.builder()

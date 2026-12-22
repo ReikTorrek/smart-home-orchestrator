@@ -46,8 +46,9 @@ public class HomeAssistantEntityMapper {
                 domain,
                 name,
                 state.state(),
-                actions,
+                null,
                 List.of(),
+                actions,
                 actionless
         ));
     }
@@ -73,13 +74,8 @@ public class HomeAssistantEntityMapper {
     }
 
     private String extractName(HomeAssistantState state) {
-        Object friendlyName = state.attributes().friendlyName();
-
-        if (friendlyName instanceof String name && !name.isBlank()) {
-            return name;
-        }
-
-        return state.entityId();
+        String name = state.attributes() == null ? null : state.attributes().friendlyName();
+        return name == null || name.isBlank() ? state.entityId() : name;
     }
 
     private List<SmartHomeAction> resolveActions(HomeAssistantState state, String domain) {

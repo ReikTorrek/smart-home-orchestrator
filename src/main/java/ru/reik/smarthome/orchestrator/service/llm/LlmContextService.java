@@ -2,8 +2,10 @@ package ru.reik.smarthome.orchestrator.service.llm;
 
 import org.springframework.stereotype.Service;
 import ru.reik.smarthome.orchestrator.client.HomeAssistantClient;
+import ru.reik.smarthome.orchestrator.dto.assistant.AssistantRequest;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantState;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantStateAttributes;
+import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationTurn;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmEntityContext;
 import ru.reik.smarthome.orchestrator.dto.smarthome.SmartHomeEntity;
 import ru.reik.smarthome.orchestrator.service.CatalogService;
@@ -11,7 +13,6 @@ import ru.reik.smarthome.orchestrator.service.CatalogService;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -19,14 +20,17 @@ import java.util.stream.Collectors;
 public class LlmContextService {
     private final CatalogService catalogService;
     private final HomeAssistantClient homeAssistantClient;
+    private final LlmCandidateSelector candidateSelector;
 
-    public LlmContextService(CatalogService catalogService, HomeAssistantClient homeAssistantClient) {
+    public LlmContextService(CatalogService catalogService, HomeAssistantClient homeAssistantClient,
+                             LlmCandidateSelector candidateSelector) {
         this.catalogService = catalogService;
         this.homeAssistantClient = homeAssistantClient;
+        this.candidateSelector = candidateSelector;
     }
 
-    public List<LlmEntityContext> getCurrentEntities() {
-        List<SmartHomeEntity> catalog = catalogService.getEntities();
+    public LlmCandidateSelector.Selection resolve(AssistantRequest request, List<LlmConversationTurn> history) {
+        CatalogService.Snapshot snapshot = catalogService.getSnapshot();
 
         Map<String, HomeAssistantState> currentStates =
                 homeAssistantClient.getStates()
@@ -36,31 +40,27 @@ public class LlmContextService {
                                 Function.identity()
                         ));
 
-        return catalog.stream()
+        List<LlmEntityContext> entities = snapshot.entities().stream()
                 .map(entity -> mapEntity(entity, currentStates.get(entity.entityId())))
-                .flatMap(Optional::stream)
                 .toList();
+        return candidateSelector.select(request, history, entities, snapshot.rooms());
     }
 
-    private Optional<LlmEntityContext> mapEntity(
+    private LlmEntityContext mapEntity(
             SmartHomeEntity entity,
             HomeAssistantState currentState
     ) {
-        if (currentState == null) {
-            return Optional.empty();
-        }
-
-        return Optional.of(new LlmEntityContext(
+        boolean available = currentState != null && currentState.actionUnavailableReason() == null;
+        return new LlmEntityContext(
                 entity.entityId(),
                 entity.domain(),
                 entity.name(),
-                currentState.state(),
-                extractCurrentValues(
-                        entity.domain(),
-                        currentState.attributes()
-                ),
-                entity.actions()
-        ));
+                currentState == null ? "missing" : currentState.state() == null ? "unknown" : currentState.state(),
+                entity.room(),
+                entity.aliases(),
+                available ? extractCurrentValues(entity.domain(), currentState.attributes()) : Map.of(),
+                available && !"sensor".equals(entity.domain()) ? entity.actions() : List.of()
+        );
     }
 
     private Map<String, Object> extractCurrentValues(
@@ -88,9 +88,7 @@ public class LlmContextService {
         if (attributes.brightness() != null) {
             values.put(
                     "brightness_pct",
-                    convertBrightnessToPercent(
-                            attributes.brightness()
-                    )
+                    attributes.brightnessPercent()
             );
         }
 
@@ -151,11 +149,4 @@ public class LlmContextService {
         }
     }
 
-    private int convertBrightnessToPercent(
-            int brightness
-    ) {
-        return (int) Math.round(
-                brightness * 100.0 / 255.0
-        );
-    }
 }

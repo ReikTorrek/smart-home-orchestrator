@@ -8,7 +8,6 @@ import org.springframework.validation.annotation.Validated;
 @ConfigurationProperties(prefix = "home-assistant")
 public record HomeAssistantProperties(
         @NotBlank String longLivedToken,
-        @NotBlank String baseUrl,
-        @NotBlank String testEntityId
+        @NotBlank String baseUrl
 ) {
 }

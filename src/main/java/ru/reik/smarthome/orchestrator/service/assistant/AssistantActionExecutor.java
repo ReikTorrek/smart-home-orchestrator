@@ -3,6 +3,8 @@ package ru.reik.smarthome.orchestrator.service.assistant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientException;
 import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionReport;
 import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionResult;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantActionPayload;
@@ -42,21 +44,21 @@ public class AssistantActionExecutor {
                     exception
             );
 
-            return ActionExecutionResult.failure(
-                    action,
-                    getErrorMessage(exception)
-            );
+            return ActionExecutionResult.failure(action, getErrorMessage(exception));
         }
     }
 
     private String getErrorMessage(Exception exception) {
-        if (
-                exception.getMessage() == null
-                        || exception.getMessage().isBlank()
-        ) {
-            return "Неизвестная ошибка выполнения";
+        if (exception instanceof ResourceAccessException) {
+            return "Результат команды неизвестен: Home Assistant не подтвердил приём.";
+        }
+        if (exception instanceof RestClientException) {
+            return "Home Assistant вернул ошибку при отправке команды.";
+        }
+        if (exception instanceof IllegalArgumentException || exception instanceof IllegalStateException) {
+            return exception.getMessage();
         }
 
-        return exception.getMessage();
+        return "Не удалось подтвердить результат команды.";
     }
 }

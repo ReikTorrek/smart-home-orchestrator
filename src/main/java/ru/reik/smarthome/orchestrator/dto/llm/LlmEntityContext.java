@@ -10,6 +10,8 @@ public record LlmEntityContext(
         String domain,
         String name,
         String state,
+        String room,
+        List<String> aliases,
         Map<String, Object> currentValues,
         List<SmartHomeAction> actions
 ) {
@@ -21,5 +23,9 @@ public record LlmEntityContext(
         actions = actions == null
                 ? List.of()
                 : List.copyOf(actions);
+    }
+
+    public LlmEntityContext withActions(List<SmartHomeAction> actions) {
+        return new LlmEntityContext(entityId, domain, name, state, room, aliases, currentValues, actions);
     }
 }

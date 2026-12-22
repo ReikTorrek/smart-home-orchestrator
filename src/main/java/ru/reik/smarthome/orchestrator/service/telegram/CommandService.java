@@ -113,13 +113,13 @@ public class CommandService {
 
             HomeAssistantActionPayload payload = new HomeAssistantActionPayload(parts[1], parts[2], parameters);
             AssistantResponse response = AssistantResponse.withAction(
-                    "Выполнено: %s → %s".formatted(payload.entityId(),payload.actionCode()),
+                    "",
                     payload
             );
 
             return AssistantHandlerResult.save(response);
-        } catch (Exception exception) {
-            return AssistantHandlerResult.skip(AssistantResponse.text(exception.getMessage()));
+        } catch (RuntimeException exception) {
+            return AssistantHandlerResult.skip(AssistantResponse.text("Не удалось разобрать параметры команды /ha_do."));
         }
     }
 

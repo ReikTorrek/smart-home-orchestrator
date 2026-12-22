@@ -1,16 +1,16 @@
 package ru.reik.smarthome.orchestrator.dto.llm;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import java.util.List;
 import java.util.Map;
 
 public record LlmPlan(
         String answer,
-        List<Action> actions
+        @JsonProperty(required = true) List<Action> actions
 ) {
     public LlmPlan {
-        actions = actions == null
-                ? List.of()
-                : List.copyOf(actions);
+        actions = List.copyOf(actions);
     }
 
     public record Action(

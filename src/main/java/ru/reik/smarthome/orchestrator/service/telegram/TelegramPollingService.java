@@ -86,6 +86,10 @@ public class TelegramPollingService {
         String text = "";
         if (message.containsKey("voice")) {
             text = telegramVoiceService.handleMessage(message);
+            if (text.isBlank()) {
+                sendMessageWithRetry(chatId.longValue(), "Не удалось распознать речь в голосовом сообщении.");
+                return;
+            }
         } else if (message.containsKey("text")) {
             text = telegramTextService.handleMessage(message);
         }

@@ -8,10 +8,15 @@ public record SmartHomeEntity(
         String domain,
         String name,
         String state,
+        String room,
+        List<String> aliases,
         List<SmartHomeAction> actions,
-        List<SmartHomeSensorAttributes> attributes,
         boolean actionless
 ) {
+    public SmartHomeEntity withLocation(String room, List<String> aliases) {
+        return new SmartHomeEntity(entityId, domain, name, state, room, List.copyOf(aliases), actions, actionless);
+    }
+
     public String formatEntity() {
         String actions = this.actions().stream()
                 .map(SmartHomeAction::title)

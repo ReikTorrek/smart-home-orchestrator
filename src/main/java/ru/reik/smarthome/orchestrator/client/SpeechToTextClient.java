@@ -1,6 +1,7 @@
 package ru.reik.smarthome.orchestrator.client;
 
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -42,21 +43,12 @@ public class SpeechToTextClient {
 
         body.add("file", filePart);
 
-        Map response = restClient.post()
+        Map<String, Object> response = restClient.post()
                 .uri("/transcribe")
                 .body(body)
                 .retrieve()
-                .body(Map.class);
+                .body(new ParameterizedTypeReference<>() {});
 
-//        if (response == null
-//                || response.text() == null
-//                || response.text().isBlank()) {
-//
-//            throw new IllegalStateException(
-//                    "STT returned empty transcription"
-//            );
-//        }
-
-        return response.get("text").toString();
+        return response != null && response.get("text") instanceof String text ? text.strip() : "";
     }
 }

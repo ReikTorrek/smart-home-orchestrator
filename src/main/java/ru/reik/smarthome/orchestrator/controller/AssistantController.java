@@ -27,7 +27,7 @@ public class AssistantController {
                 AssistantClientType.AUDIO,
                 request.conversationId(),
                 request.text(),
-                null
+                request.clientId()
         );
 
         AssistantResponse response = assistantOrchestratorService.handle(assistantRequest);

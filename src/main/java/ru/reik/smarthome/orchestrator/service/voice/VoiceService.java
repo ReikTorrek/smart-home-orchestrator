@@ -15,16 +15,10 @@ public class VoiceService {
     }
 
     public AssistantHandlerResult handle(AssistantRequest request) {
-        return handleAiPlan(request);
-    }
-
-    private AssistantHandlerResult handleAiPlan(AssistantRequest request) {
-        String userCommand = request.text();
-
-        if (userCommand.isBlank()) {
+        if (request.text().isBlank()) {
             return AssistantHandlerResult.skip(AssistantResponse.text("Текст команды не был распознан"));
         }
 
-        return llmPlanningService.createPlan(new AssistantRequest(request.clientType(), request.conversationId(), userCommand, null));
+        return llmPlanningService.createPlan(request);
     }
 }

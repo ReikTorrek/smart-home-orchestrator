@@ -18,12 +18,16 @@ public record HomeAssistantState(
         OffsetDateTime lastChanged,
 
         @JsonProperty("last_updated")
-        OffsetDateTime lastUpdated,
-
-        @JsonProperty("min_color_temp_kelvin")
-        Integer minColorTempKelvin,
-
-        @JsonProperty("max_color_temp_kelvin")
-        Integer maxColorTempKelvin
+        OffsetDateTime lastUpdated
 ) {
+    public String actionUnavailableReason() {
+        if ("unavailable".equals(state)) {
+            return "Устройство недоступно.";
+        }
+        // Home Assistant reports an unactivated scene as unknown.
+        if (state == null || state.isBlank() || ("unknown".equals(state) && !entityId.startsWith("scene."))) {
+            return "Состояние устройства неизвестно.";
+        }
+        return null;
+    }
 }

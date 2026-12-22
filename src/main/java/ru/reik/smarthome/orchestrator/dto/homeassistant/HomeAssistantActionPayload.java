@@ -1,12 +1,19 @@
 package ru.reik.smarthome.orchestrator.dto.homeassistant;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 import java.util.Map;
 
 public record HomeAssistantActionPayload(
         String entityId,
         String actionCode,
-        Map<String, Object> parameters
+        Map<String, Object> parameters,
+        @JsonIgnore int brightnessDirection
 ) {
+    public HomeAssistantActionPayload(String entityId, String actionCode, Map<String, Object> parameters) {
+        this(entityId, actionCode, parameters, 0);
+    }
+
     public HomeAssistantActionPayload {
         if (entityId == null || entityId.isBlank()) {
             throw new IllegalArgumentException(
