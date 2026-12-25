@@ -8,8 +8,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -25,6 +30,9 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/test-deploy.sh
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -35,39 +43,23 @@ jobs:
           RIN_TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/rin_test
           RIN_TEST_DB_PASSWORD: ${{ github.run_id }}
 
-      - name: Configure SSH
+      - name: Deploy and verify
         if: github.event_name == 'workflow_dispatch'
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
-          test "$GITHUB_REF" = refs/heads/master
+          set -euo pipefail
+          : "${DEPLOY_SSH_KEY:?Missing DEPLOY_SSH_KEY}" "${DEPLOY_KNOWN_HOSTS:?Missing DEPLOY_KNOWN_HOSTS}"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-
-      - name: Upload JAR
-        if: github.event_name == 'workflow_dispatch'
-        run: >-
-          scp -P 2222 -i ~/.ssh/deploy_key
-          build/libs/smart-home-orchestrator-0.0.1-SNAPSHOT.jar
-          smart-home-deploy@91.214.240.166:/var/www/smart-home-orchestrator/build/libs/smart-home-orchestrator-0.0.1-SNAPSHOT.jar.new
-
-      - name: Restart and verify
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          ssh -p 2222 -i ~/.ssh/deploy_key smart-home-deploy@91.214.240.166 bash -se <<'REMOTE'
-          set -eu
-          cd /var/www/smart-home-orchestrator/build/libs
-          mv smart-home-orchestrator-0.0.1-SNAPSHOT.jar.new smart-home-orchestrator-0.0.1-SNAPSHOT.jar
-          sudo -n /usr/bin/systemctl restart smart-home-orchestrator.service
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:8082/actuator/health; then
-              exit 0
-            fi
-            sleep 2
-          done
-          /usr/bin/systemctl status smart-home-orchestrator.service --no-pager
-          exit 1
-          REMOTE
+          unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+          target=smart-home-deploy@91.214.240.166
+          directory=/var/www/smart-home-orchestrator/build/libs
+          jar=smart-home-orchestrator-0.0.1-SNAPSHOT.jar
+          digest=$(sha256sum "build/libs/$jar" | cut -d' ' -f1)
+          options=(-i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
+          scp -P 2222 "${options[@]}" "build/libs/$jar" "$target:$directory/$jar.new"
+          ssh -p 2222 "${options[@]}" "$target" "cd $directory && bash -s -- $jar $digest" < .github/scripts/deploy.sh
