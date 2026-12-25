@@ -90,8 +90,7 @@ public class LlmPlanningService {
 
         LlmEnvironmentContext envContext = environmentContextService.getCurrent();
 
-        List<LlmMessage> messages = buildMessages(selection.useHistory() ? history : List.of(), command, selection,
-                envContext, facts.preferences());
+        List<LlmMessage> messages = buildMessages(history, command, selection, envContext, facts.preferences());
 
         String responseJson;
         try {
@@ -161,6 +160,9 @@ public class LlmPlanningService {
             ObjectNode historyNode = objectMapper.createObjectNode();
 
             historyNode.set("plan", objectMapper.valueToTree(turn.assistantResponse()));
+            if (turn.completedAt() != null) {
+                historyNode.put("completedAt", turn.completedAt().toString());
+            }
 
             if (turn.executionResult() != null) {
                 historyNode.set("executionResult", objectMapper.valueToTree(turn.executionResult()));
