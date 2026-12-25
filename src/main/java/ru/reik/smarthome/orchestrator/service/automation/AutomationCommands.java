@@ -135,7 +135,8 @@ public record AutomationCommands(AutomationStore store, HomeAssistantEvents even
         if (previous != null) {
             messages.add(LlmMessage.assistant(json.writeValueAsString(previous.rule())));
         }
-        messages.add(LlmMessage.user(prompts.buildUserPrompt(text, entities, environment.getCurrent(), null, facts.preferences())));
+        messages.add(LlmMessage.user(prompts.buildUserPrompt(text, entities, environment.getCurrent(), null,
+                facts.preferences(), List.of())));
         String response;
         try {
             response = llm.chat(messages, 0);

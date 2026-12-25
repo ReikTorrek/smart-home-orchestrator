@@ -14,16 +14,12 @@ import ru.reik.smarthome.orchestrator.dto.llm.*;
 import ru.reik.smarthome.orchestrator.service.llm.context.LlmConversationStore;
 import ru.reik.smarthome.orchestrator.service.llm.context.UserFactStore;
 import ru.reik.smarthome.orchestrator.service.automation.AutomationCommands;
-import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.cfg.EnumFeature;
-import tools.jackson.databind.node.ObjectNode;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 
 @Service
@@ -88,9 +84,9 @@ public class LlmPlanningService {
                     .record(() -> planMapper.map(selection.plan(), selection.entities())));
         }
 
-        LlmEnvironmentContext envContext = environmentContextService.getCurrent();
-
-        List<LlmMessage> messages = buildMessages(history, command, selection, envContext, facts.preferences());
+        String prompt = promptFactory.buildUserPrompt(command, selection.entities(), environmentContextService.getCurrent(),
+                selection.roomHint(), facts.preferences(), history);
+        var messages = List.of(LlmMessage.system(promptFactory.buildSystemPrompt()), LlmMessage.user(prompt));
 
         String responseJson;
         try {
@@ -115,7 +111,8 @@ public class LlmPlanningService {
                 .with(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
                 .with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .readValue(responseJson);
-        AssistantResponse response = planMapper.map(plan, selection.entities());
+        var actions = plan.actions().stream().map(this::normalizeLightAction).toList();
+        AssistantResponse response = planMapper.map(new LlmPlan(plan.type(), plan.answer(), actions), selection.entities());
         if (!selection.accepts(response.actions())) {
             throw new IllegalArgumentException("Brightness must change in the requested direction");
         }
@@ -128,52 +125,17 @@ public class LlmPlanningService {
                 .toList());
     }
 
+    private LlmPlan.Action normalizeLightAction(LlmPlan.Action action) {
+        // A model can use the HA service name for dimming. Validate and verify the actual brightness.
+        if ("turn_on".equals(action.actionCode()) && action.entityId().startsWith("light.")
+                && action.parameters().size() == 1 && action.parameters().get("brightness_pct") instanceof Number pct
+                && pct.doubleValue() > 0) {
+            return new LlmPlan.Action(action.entityId(), "set_brightness", action.parameters());
+        }
+        return action;
+    }
+
     public void clearConversation(AssistantRequest request) {
         conversationStore.clear(LlmConversationKey.from(request));
-    }
-
-    private List<LlmMessage> buildMessages(
-            List<LlmConversationTurn> history,
-            String command,
-            LlmCandidateSelector.Selection selection,
-            LlmEnvironmentContext envContext,
-            Map<String, String> preferences
-    ) {
-        List<LlmMessage> messages = new ArrayList<>();
-
-        messages.add(LlmMessage.system(promptFactory.buildSystemPrompt()));
-
-        for (LlmConversationTurn turn : history) {
-            messages.add(LlmMessage.user(turn.userMessage()));
-            messages.add(LlmMessage.assistant(buildAssistantHistoryContent(turn)));
-        }
-
-        String prompt = promptFactory.buildUserPrompt(command, selection.entities(), envContext, selection.roomHint(), preferences);
-        LlmMessage message = LlmMessage.user(prompt);
-        messages.add(message);
-
-        return List.copyOf(messages);
-    }
-
-    private String buildAssistantHistoryContent(LlmConversationTurn turn) {
-        try {
-            ObjectNode historyNode = objectMapper.createObjectNode();
-
-            historyNode.set("plan", objectMapper.valueToTree(turn.assistantResponse()));
-            if (turn.completedAt() != null) {
-                historyNode.put("completedAt", turn.completedAt().toString());
-            }
-
-            if (turn.executionResult() != null) {
-                historyNode.set("executionResult", objectMapper.valueToTree(turn.executionResult()));
-            }
-
-            return objectMapper.writeValueAsString(historyNode);
-        } catch (JacksonException exception) {
-            throw new IllegalStateException(
-                    "Не удалось сформировать историю для модели",
-                    exception
-            );
-        }
     }
 }

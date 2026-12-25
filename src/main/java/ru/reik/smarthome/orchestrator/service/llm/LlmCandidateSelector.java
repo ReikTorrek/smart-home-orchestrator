@@ -12,15 +12,12 @@ import ru.reik.smarthome.orchestrator.dto.llm.LlmPlan;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -31,8 +28,9 @@ public class LlmCandidateSelector {
     // shortcut: common Russian endings cover household names, use configured aliases for irregular forms.
     private static final Pattern CASE_ENDING = Pattern.compile(
             "^([а-я]{3,}?)(?:иями|ями|ами|ого|его|ему|ому|ыми|ими|ую|юю|ая|яя|ое|ее|ые|ие|ий|ый|ой|ей|ом|ем|ах|ях|ов|ев|ам|ям|им|ым|а|я|у|ю|е|ы|и|о|й)$");
-    // shortcut: recognize common locative endings, and use HA room names for exact identification.
-    private static final Pattern LOCATION_SUFFIX = Pattern.compile("(?:^| )(?:в|на) ((?:[а-я]+ ){0,2}[а-я]{2,}(?:е|ой|ей|у))$");
+    private static final Pattern DIRECT = Pattern.compile(
+            "^(?:(?:рин|пожалуйста) )*(включи|выключи|зажги|погаси|переключи) (.+?)(?: пожалуйста)?$");
+    private static final Pattern LOCATION_SUFFIX = Pattern.compile("^([^ ]+) (?:в|на) ([а-я]{2,}(?:е|ой|ей|у))$");
     private static final String SET_BRIGHTNESS = "set_brightness";
     private static final String BRIGHTNESS_PERCENT = "brightness_pct";
     private static final Duration LIGHT_FOLLOW_UP = Duration.ofMinutes(5);
@@ -46,133 +44,97 @@ public class LlmCandidateSelector {
     public Selection select(AssistantRequest request, List<LlmConversationTurn> history,
                             List<LlmEntityContext> entities, Map<String, String> rooms, Map<String, String> personalAliases) {
         String command = words(request.text()).replaceFirst(" и (?:все|больше ничего)$", "");
-        String isolatedBrightness = command.replaceFirst(" (?:и )?не (?:меняй|трогай) (?:цвет|цвета)$", "");
-        if (brightnessDirection(isolatedBrightness) != 0) {
-            command = isolatedBrightness;
-        }
         String search = inflected(command);
-        boolean group = containsAny(command, "весь", "вся", "все", "всю", "всех", "оба", "обе");
         boolean wholeHouse = containsAny(command, "по всему дому", "во всем доме", "во всех комнатах",
                 "по всем комнатам", "по всей квартире", "во всей квартире", "везде")
-                || group && containsAny(command, "в доме", "в квартире");
-        boolean answeringQuestion = answersPreviousQuestion(command, history);
-        String previousCommand = answeringQuestion ? words(history.getLast().userMessage()) : "";
-        String previousSearch = inflected(previousCommand);
-        boolean lightingAnswer = containsAny(previousSearch, "свет");
-        boolean compound = containsAny(command, "и", "затем", "потом", "кроме")
-                || lightingAnswer && request.text().contains(",");
-        List<String> requestedRooms = wholeHouse ? List.of() : explicitRooms(search, entities, rooms, compound);
-        boolean keepRoom = lightingAnswer && requestedRooms.isEmpty() && !wholeHouse;
-        List<String> explicitRooms = keepRoom
-                ? explicitRooms(previousSearch, entities, rooms, false) : requestedRooms;
-        if ((!wholeHouse && requestedRooms.isEmpty() && hasUnresolvedLocation(command, entities))
-                || (keepRoom && explicitRooms.isEmpty() && hasUnresolvedLocation(previousCommand, entities))) {
-            return Selection.question("Не нашла указанное место. Как называется комната или устройство?");
+                || containsAny(command, "весь", "вся", "все", "всю") && containsAny(command, "в доме", "в квартире");
+        var direct = DIRECT.matcher(command);
+        String target = direct.matches() ? inflected(direct.group(2)) : "";
+        List<String> requestedRooms = wholeHouse ? List.of() : explicitRooms(search, entities, rooms);
+        boolean followUp = !wholeHouse && requestedRooms.isEmpty() && answersPreviousQuestion(command, history);
+        String previous = followUp ? words(history.getLast().userMessage()) : "";
+        var explicitRooms = followUp ? explicitRooms(inflected(previous), entities, rooms) : requestedRooms;
+        if (!wholeHouse && explicitRooms.isEmpty() && (hasUnresolvedLocation(command, entities)
+                || followUp && hasUnresolvedLocation(previous, entities))) {
+            return Selection.question("Не нашла такую комнату. Где именно?");
         }
-        String terminalRoom = request.clientId() == null ? null : settings.clientRooms().get(request.clientId());
-        if (terminalRoom != null) {
-            terminalRoom = rooms.getOrDefault(terminalRoom, terminalRoom);
-        }
-        List<LlmEntityContext> scoped = entities.stream()
-                .filter(entity -> !lightingAnswer || "light".equals(entity.domain()))
-                .filter(entity -> explicitRooms.isEmpty() || explicitRooms.stream().anyMatch(room -> inRoom(entity, room)))
-                .toList();
+        String terminal = request.clientId() == null ? null : settings.clientRooms().get(request.clientId());
+        String terminalRoom = terminal == null ? null : rooms.getOrDefault(terminal, terminal);
+        String roomHint = wholeHouse ? null : explicitRooms.isEmpty() ? terminalRoom : String.join(", ", explicitRooms);
+        List<LlmEntityContext> scoped = explicitRooms.isEmpty() ? entities : entities.stream()
+                .filter(entity -> explicitRooms.stream().anyMatch(room -> inRoom(entity, room))).toList();
         if (scoped.isEmpty()) {
-            if (lightingAnswer) {
-                return Selection.reply("Не нашла подходящего освещения.");
-            }
             return Selection.reply(explicitRooms.isEmpty() ? "В каталоге пока нет устройств умного дома."
                     : "Не нашла устройств в указанной комнате.");
         }
-        String roomHint = wholeHouse ? null : explicitRooms.isEmpty() ? terminalRoom : String.join(", ", explicitRooms);
-        List<String> personalTargets = aliasTargets(search, personalAliases);
-        for (String id : personalTargets) {
-            if (entities.stream().noneMatch(entity -> entity.entityId().equals(id))) {
-                return Selection.reply("Устройство из личного алиаса отсутствует в каталоге. Проверь /memory.");
-            }
-            if (scoped.stream().noneMatch(entity -> entity.entityId().equals(id))) {
-                return Selection.reply("Устройство из личного алиаса не найдено в указанной комнате.");
-            }
-        }
-        boolean switchOffLight = command.matches("(?:(?:рин|пожалуйста) )*(?:выключи|погаси) свет(?: пожалуйста)?");
-        boolean recentAction = !history.isEmpty() && recentSuccess(history.getLast());
-        if (personalTargets.isEmpty() && explicitRooms.isEmpty() && recentAction) {
-            if (switchOffLight) {
-                Selection followUp = turnOffRecentLights(history.getLast(), scoped);
-                if (followUp != null) {
-                    return followUp;
-                }
-            }
-            var last = history.getLast().executionResult().actions();
-            if (search.matches("(?:(?:а|и) )?(?:друг|втор)(?: свет| ламп| светильник)? тож")
-                    && !last.isEmpty() && last.stream().allMatch(action ->
-                            action.entityId().startsWith("light.") && "turn_off".equals(action.actionCode()))) {
-                return remainingLights(history, scoped);
-            }
-        }
-        if (compound && !lightingAnswer) {
-            return new Selection(scoped, roomHint, null, 0);
-        }
 
-        int brightnessDirection = brightnessDirection(command);
-        List<LlmEntityContext> named = compound ? scoped : strongestMatches(search, scoped);
-        if (!compound && !group && !wholeHouse && !personalTargets.isEmpty()) {
-            named = scoped.stream().filter(entity -> personalTargets.contains(entity.entityId())).toList();
-        }
-        if (answeringQuestion && named.isEmpty() && (lightingAnswer || !explicitRooms.isEmpty())) {
-            search = previousSearch;
-            named = strongestMatches(search, scoped);
-        }
-        if (!wholeHouse && explicitRooms.isEmpty()) {
-            boolean resolvedReference = false;
-            boolean pronoun = containsAny(command, "ее", "его", "их", "ей", "ему");
-            if (!answeringQuestion && (pronoun && named.isEmpty() || brightnessDirection != 0 && named.size() != 1)) {
-                List<String> previous = previousTargets(history, entities, brightnessDirection != 0, pronoun);
-                List<LlmEntityContext> linked = (named.isEmpty() ? entities : named).stream()
-                        .filter(entity -> previous.contains(entity.entityId())).toList();
-                if (named.isEmpty() && linked.isEmpty()) {
-                    return previous.isEmpty() ? Selection.question("Какое устройство ты имеешь в виду?")
-                            : Selection.reply("Устройство из предыдущей команды больше отсутствует в каталоге.");
-                }
-                if (named.isEmpty() && previous.size() > linked.size()) {
-                    return Selection.question("Какое устройство из предыдущей команды ты имеешь в виду?");
-                }
-                if (!linked.isEmpty()) {
-                    named = linked;
-                    roomHint = null;
-                    resolvedReference = true;
+        // A mention can describe an exception or a light to replace. Only bind exact direct requests.
+        List<String> aliases = personalAliases.entrySet().stream()
+                .filter(entry -> inflected(entry.getKey()).equals(target))
+                .map(Map.Entry::getValue).toList();
+        boolean light = "свет".equals(target) || target.startsWith("свет ")
+                && !request.text().contains(",") && !containsAny(command, "и", "потом", "затем", "кроме");
+        boolean switchOff = aliases.isEmpty() && "свет".equals(target)
+                && ("выключи".equals(direct.group(1)) || "погаси".equals(direct.group(1)));
+
+        if (!aliases.isEmpty()) {
+            scoped = scoped.stream().filter(entity -> aliases.contains(entity.entityId())).toList();
+            if (scoped.isEmpty()) {
+                return Selection.reply("Устройство из личного алиаса отсутствует в выбранной области. Проверь /memory.");
+            }
+        } else if (!target.isEmpty()) {
+            var named = scoped.stream().filter(entity -> light ? "light".equals(entity.domain())
+                    : names(entity).anyMatch(name -> inflected(name).equals(target))).toList();
+            if (switchOff && explicitRooms.isEmpty()) {
+                var selection = turnOffRecentLights(history, named);
+                if (selection != null) {
+                    return selection;
                 }
             }
-            if (!resolvedReference && terminalRoom != null) {
-                String preferredRoom = terminalRoom;
-                List<LlmEntityContext> nearby = named.stream().filter(entity -> inRoom(entity, preferredRoom)).toList();
+            if (!named.isEmpty() && explicitRooms.isEmpty() && terminalRoom != null && !wholeHouse
+                    && (!light || "свет".equals(target))) {
+                var nearby = named.stream().filter(entity -> inRoom(entity, terminalRoom)).toList();
                 if (!nearby.isEmpty()) {
                     named = nearby;
                 }
             }
+            if (!named.isEmpty()) {
+                scoped = named;
+            } else if (light) {
+                return Selection.reply("Не вижу доступного освещения.");
+            }
         }
-        if (named.isEmpty() && !explicitRooms.isEmpty() && !strongestMatches(search, entities).isEmpty()) {
-            return Selection.reply("Не нашла подходящего устройства в указанной комнате.");
+        if (switchOff) {
+            var on = scoped.stream().filter(entity -> "on".equals(entity.state())).toList();
+            if (on.size() > 1) {
+                return Selection.question("Какой свет погасить?");
+            }
+            if (!on.isEmpty()) {
+                return new Selection(on.stream().map(this::offOnly).toList(), roomHint, null, 0);
+            }
+            return Selection.reply(scoped.stream().allMatch(entity -> "off".equals(entity.state()))
+                    ? "Свет уже погашен." : "Не вижу, горит ли сейчас свет.");
         }
-        boolean bareCommand = !recentAction && command.matches("(?:включи|выключи|погаси|зажги) [^ ]+");
-        if (!group && !wholeHouse && !lightingAnswer && named.size() > 1
-                && (switchOffLight || bareCommand || named.stream().anyMatch(entity -> !"light".equals(entity.domain())))) {
-            return Selection.question(switchOffLight ? "Какой свет погасить?" : clarifyingQuestion(named));
+        if (explicitRooms.isEmpty() && !history.isEmpty() && recentSuccess(history.getLast())
+                && search.matches("(?:(?:а|и) )?(?:друг|втор)(?: свет| ламп| светильник)? тож")) {
+            var last = history.getLast().executionResult().actions();
+            if (!last.isEmpty() && last.stream().allMatch(action ->
+                    action.entityId().startsWith("light.") && "turn_off".equals(action.actionCode()))) {
+                return remainingLights(history, scoped);
+            }
         }
-        if (named.size() == 1) {
-            String reason = unavailableReason(named.getFirst());
+        if (scoped.size() == 1 && !target.isEmpty()) {
+            String reason = unavailableReason(scoped.getFirst());
             if (reason != null) {
                 return Selection.reply(reason);
             }
         }
-        List<LlmEntityContext> candidates = named.isEmpty() ? scoped : named;
-        if (brightnessDirection != 0) {
-            candidates = candidates.stream().map(this::brightnessOnly).toList();
-            if (candidates.stream().allMatch(entity -> entity.actions().isEmpty())) {
-                return Selection.reply("Не удалось определить текущую яркость подходящего устройства.");
-            }
+        String brightness = command.replaceFirst(" (?:и )?не (?:меняй|трогай) (?:цвет|цвета)$", "");
+        int direction = brightnessDirection(brightness);
+        if (direction != 0 && !containsAny(brightness, "и", "затем", "потом", "кроме")) {
+            return new Selection(scoped.stream().map(this::brightnessOnly).toList(), roomHint, null, direction);
         }
-        return new Selection(candidates, roomHint, null, brightnessDirection);
+        return new Selection(scoped, roomHint, null, 0);
     }
 
     private static boolean recentSuccess(LlmConversationTurn turn) {
@@ -185,24 +147,37 @@ public class LlmCandidateSelector {
                 .map(LlmExecutionResult.ActionResult::entityId).toList();
         var discussed = history.stream().filter(LlmCandidateSelector::recentSuccess)
                 .flatMap(turn -> turn.executionResult().actions().stream())
+                .filter(action -> !"turn_off".equals(action.actionCode()))
                 .map(LlmExecutionResult.ActionResult::entityId)
-                .filter(id -> id.startsWith("light.") && !justOff.contains(id))
-                .collect(Collectors.toCollection(HashSet::new));
+                .filter(id -> id.startsWith("light.")).distinct().toList();
+        var others = discussed.stream().filter(id -> !justOff.contains(id)).toList();
         var lights = entities.stream().filter(entity -> "light".equals(entity.domain())).toList();
-        if (discussed.isEmpty()) {
-            var on = lights.stream().filter(light -> "on".equals(light.state()) && !justOff.contains(light.entityId())).toList();
-            if (on.size() == 1) {
-                discussed.add(on.getFirst().entityId());
-            }
+        var remaining = lights.stream()
+                .filter(light -> !justOff.contains(light.entityId()) && "on".equals(light.state()))
+                .filter(light -> others.isEmpty() || others.contains(light.entityId()))
+                .map(this::offOnly)
+                .toList();
+        boolean pair = discussed.size() == 2 && justOff.size() == 1 && discussed.contains(justOff.getFirst());
+        if (pair && remaining.size() == 1 && !remaining.getFirst().actions().isEmpty()
+                && lights.stream().anyMatch(light -> justOff.contains(light.entityId()) && "off".equals(light.state()))) {
+            return turnOff(remaining, "Тоже погасила.");
         }
-        var candidates = lights.stream()
-                .map(light -> light.withActions(discussed.contains(light.entityId()) && "on".equals(light.state())
-                        ? light.actions().stream().filter(action -> "turn_off".equals(action.code())).toList()
-                        : List.of())).toList();
-        return new Selection(candidates, null, null, 0);
+        if (remaining.isEmpty() || others.isEmpty() && remaining.size() > 1) {
+            remaining = lights.stream().map(light -> light.withActions(List.of())).toList();
+        }
+        return new Selection(remaining, null, null, 0);
     }
 
-    private Selection turnOffRecentLights(LlmConversationTurn turn, List<LlmEntityContext> entities) {
+    private LlmEntityContext offOnly(LlmEntityContext light) {
+        return light.withActions(light.actions().stream().filter(action -> "turn_off".equals(action.code())).toList());
+    }
+
+    private Selection turnOffRecentLights(List<LlmConversationTurn> history, List<LlmEntityContext> entities) {
+        var turn = history.reversed().stream().dropWhile(item -> item.assistantResponse().type() == PlanType.READ)
+                .findFirst().orElse(null);
+        if (turn == null || !recentSuccess(turn)) {
+            return null;
+        }
         var ids = turn.assistantResponse().actions().stream()
                 .filter(action -> action.entityId().startsWith("light."))
                 .filter(action -> switch (action.actionCode()) {
@@ -223,27 +198,25 @@ public class LlmCandidateSelector {
         if (on.isEmpty()) {
             return Selection.reply("Тот свет уже погашен.");
         }
-        var actions = on.stream().map(light -> new LlmPlan.Action(light.entityId(), "turn_off", Map.of())).toList();
-        String answer = on.size() == 1 ? "Погасила «" + on.getFirst().name() + "»." : "Погасила.";
+        return turnOff(on, "Погасила.");
+    }
+
+    private Selection turnOff(List<LlmEntityContext> lights, String answer) {
+        var actions = lights.stream().map(light -> new LlmPlan.Action(light.entityId(), "turn_off", Map.of())).toList();
         return new Selection(lights, null, new LlmPlan(PlanType.ACTION, answer, actions), 0);
     }
 
-    private List<String> aliasTargets(String search, Map<String, String> aliases) {
-        return aliases.entrySet().stream()
-                .filter(alias -> phraseScore(search, inflected(alias.getKey())) > 0)
-                .map(Map.Entry::getValue).distinct().toList();
-    }
-
     private boolean hasUnresolvedLocation(String command, List<LlmEntityContext> entities) {
-        var ending = LOCATION_SUFFIX.matcher(command.replaceFirst(" пожалуйста$", ""));
-        if (!ending.find() || containsAny(command, "на рассвете", "на закате", "на восходе", "на паузу")) {
+        var direct = DIRECT.matcher(command);
+        if (!direct.matches()) {
             return false;
         }
-        String location = inflected(ending.group().strip());
-        String search = inflected(command);
-        return entities.stream().flatMap(this::names)
-                .map(LlmCandidateSelector::inflected)
-                .noneMatch(name -> containsAny(name, location) && phraseScore(search, name) > 0);
+        var location = LOCATION_SUFFIX.matcher(direct.group(2));
+        if (!location.matches()) {
+            return false;
+        }
+        String place = inflected(location.group(2));
+        return entities.stream().flatMap(this::names).noneMatch(name -> containsAny(inflected(name), place));
     }
 
     private static boolean answersPreviousQuestion(String command, List<LlmConversationTurn> history) {
@@ -252,8 +225,7 @@ public class LlmCandidateSelector {
                         + "|(?:какая|какой|что)(?! нибудь))(?: .*|$)");
     }
 
-    private List<String> explicitRooms(String search, List<LlmEntityContext> entities, Map<String, String> rooms,
-                                       boolean compound) {
+    private List<String> explicitRooms(String search, List<LlmEntityContext> entities, Map<String, String> rooms) {
         Map<String, String> names = new LinkedHashMap<>(rooms);
         Stream.concat(rooms.values().stream(), Stream.concat(settings.clientRooms().values().stream(),
                         entities.stream().map(LlmEntityContext::room)))
@@ -267,65 +239,12 @@ public class LlmCandidateSelector {
             }
         });
         int best = matches.values().stream().mapToInt(Integer::intValue).max().orElse(0);
-        return matches.entrySet().stream().filter(entry -> compound || entry.getValue() == best)
+        return matches.entrySet().stream().filter(entry -> entry.getValue() == best)
                 .map(Map.Entry::getKey).toList();
-    }
-
-    private List<LlmEntityContext> strongestMatches(String search, List<LlmEntityContext> entities) {
-        int best = 0;
-        var matches = new ArrayList<LlmEntityContext>();
-        for (LlmEntityContext entity : entities) {
-            int score = nameScore(search, entity);
-            if (score > best) {
-                best = score;
-                matches.clear();
-            }
-            if (score > 0 && score == best) {
-                matches.add(entity);
-            }
-        }
-        return matches;
-    }
-
-    private int nameScore(String search, LlmEntityContext entity) {
-        int score = "light".equals(entity.domain()) && containsAny(search, "свет") ? 1 : 0;
-        for (String name : names(entity).toList()) {
-            String phrase = inflected(name);
-            score = Math.max(score, phraseScore(search, phrase));
-            if ((containsAny(search, "лент") && containsAny(phrase, "лент"))
-                    || (containsAny(search, "ламп") && containsAny(phrase, "ламп"))) {
-                score = Math.max(score, 1);
-            }
-        }
-        return score;
     }
 
     private Stream<String> names(LlmEntityContext entity) {
         return Stream.concat(Stream.of(entity.name()), entity.aliases().stream());
-    }
-
-    private List<String> previousTargets(List<LlmConversationTurn> history, List<LlmEntityContext> entities,
-                                         boolean brightness, boolean pronoun) {
-        Map<String, LlmEntityContext> current = entities.stream()
-                .collect(Collectors.toMap(LlmEntityContext::entityId, Function.identity()));
-        for (LlmConversationTurn turn : history.reversed()) {
-            if (turn.executionResult() == null) {
-                continue;
-            }
-            List<String> ids = turn.executionResult().actions().stream()
-                    .map(LlmExecutionResult.ActionResult::entityId)
-                    .filter(id -> !brightness || canReferToBrightness(id, current.get(id)))
-                    .distinct().toList();
-            if (!ids.isEmpty() || pronoun && !turn.executionResult().actions().isEmpty()) {
-                return ids;
-            }
-        }
-        return List.of();
-    }
-
-    private boolean canReferToBrightness(String id, LlmEntityContext entity) {
-        return id.startsWith("light.") && (entity == null || unavailableReason(entity) != null
-                || entity.actions().stream().anyMatch(action -> SET_BRIGHTNESS.equals(action.code())));
     }
 
     private LlmEntityContext brightnessOnly(LlmEntityContext entity) {
@@ -355,23 +274,6 @@ public class LlmCandidateSelector {
             };
         }
         return null;
-    }
-
-    private static String clarifyingQuestion(List<LlmEntityContext> candidates) {
-        List<String> rooms = candidates.stream().map(LlmEntityContext::room).filter(Objects::nonNull).distinct().toList();
-        if (candidates.size() > 3) {
-            if (rooms.size() > 1) {
-                return "В какой комнате?";
-            }
-            return candidates.stream().allMatch(entity -> "light".equals(entity.domain()))
-                    ? "Какой свет нужен?" : "Какое устройство ты имеешь в виду?";
-        }
-        if (rooms.size() == candidates.size()) {
-            return "В какой комнате: %s?".formatted(String.join(" или ", rooms));
-        }
-        List<String> names = candidates.stream().map(LlmEntityContext::name).distinct().toList();
-        return names.size() == candidates.size() ? "Какое устройство: %s?".formatted(String.join(" или ", names))
-                : "Уточни название устройства или комнату?";
     }
 
     private static boolean inRoom(LlmEntityContext entity, String room) {

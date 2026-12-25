@@ -1,5 +1,6 @@
 package ru.reik.smarthome.orchestrator.dto.llm;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import ru.reik.smarthome.orchestrator.dto.smarthome.SmartHomeAction;
 
 import java.util.List;
@@ -13,6 +14,7 @@ public record LlmEntityContext(
         String room,
         List<String> aliases,
         Map<String, Object> currentValues,
+        @JsonIgnoreProperties({"haDomain", "haService", "defaultPayload"})
         List<SmartHomeAction> actions
 ) {
     public LlmEntityContext {

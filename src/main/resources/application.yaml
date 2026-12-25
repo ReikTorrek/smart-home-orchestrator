@@ -54,20 +54,8 @@ home-assistant-discovery:
       enabled: true
       has-actions: true
       actions:
-        - code: turn_on
-          title: "Включить"
-          service: turn_on
-
-        - code: turn_off
-          title: "Выключить"
-          service: turn_off
-
-        - code: toggle
-          title: "Переключить"
-          service: toggle
-
         - code: set_brightness
-          title: "Изменить яркость"
+          title: "Включить с нужной яркостью или изменить яркость горящего света"
           service: turn_on
           required-capability: BRIGHTNESS
           parameters:
@@ -85,6 +73,18 @@ home-assistant-discovery:
               maximum: 6553
               description: "Продолжительность плавного изменения в секундах"
               required-capability: TRANSITION
+
+        - code: turn_on
+          title: "Включить без настройки яркости"
+          service: turn_on
+
+        - code: turn_off
+          title: "Выключить"
+          service: turn_off
+
+        - code: toggle
+          title: "Переключить"
+          service: toggle
 
         - code: set_color
           title: "Изменить цвет"

@@ -176,10 +176,12 @@ class AssistantRoomContextTest {
         when(ha.getStates()).thenReturn(List.of(bedroom, brighterKitchen));
         when(ha.getState(KITCHEN)).thenReturn(Optional.of(brighterKitchen));
         when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
-            JsonNode candidates = candidates(call.getArgument(0));
-            assertThat(ids(candidates)).containsExactly(KITCHEN);
-            assertThat(candidates.get(0).path("currentValues").path("brightness_pct").asInt()).isEqualTo(60);
-            assertThat(candidates.get(0).path("actions").valueStream().map(n -> n.path("code").asString()).toList())
+            List<LlmMessage> messages = call.getArgument(0);
+            assertThat(previousCommands(messages)).containsExactly("Включи ленту на кухне");
+            var target = candidates(messages).valueStream().filter(n -> KITCHEN.equals(n.path("entityId").asString()))
+                    .findFirst().orElseThrow();
+            assertThat(target.path("currentValues").path("brightness_pct").asInt()).isEqualTo(60);
+            assertThat(target.path("actions").valueStream().map(n -> n.path("code").asString()).toList())
                     .containsExactly("set_brightness");
             return plan(step(KITCHEN, "set_brightness", "{\"brightness_pct\":52}"));
         });
@@ -216,8 +218,9 @@ class AssistantRoomContextTest {
         verify(llm).chat(anyList(), eq(0));
     }
 
-    @Test
-    void telegramUnderstandsAnotherLightInTheContextOfTheLastOperation() {
+    @ParameterizedTest
+    @ValueSource(strings = {"Другой тоже", "Тогда пусть и у дивана будет темно"})
+    void telegramUnderstandsAnotherLightInTheContextOfTheLastOperation(String followUp) {
         var first = state(KITCHEN, "off", "Торшер", 0);
         var second = state(KITCHEN_CEILING, "off", "Лента у телевизора", 0);
         var firstDim = state(KITCHEN, "on", "Торшер", 51);
@@ -232,31 +235,27 @@ class AssistantRoomContextTest {
                 .thenReturn(plan(step(KITCHEN, "set_brightness", "{\"brightness_pct\":20}")))
                 .thenAnswer(call -> {
                     List<LlmMessage> messages = call.getArgument(0);
-                    assertThat(messages).contains(LlmMessage.user("Включи свет для отдыха"));
+                    assertThat(previousCommands(messages)).contains("Включи свет для отдыха");
                     assertThat(ids(candidates(messages))).contains(KITCHEN_CEILING);
                     return plan(step(KITCHEN_CEILING, "set_brightness", "{\"brightness_pct\":20}"));
                 }).thenAnswer(call -> {
                     List<LlmMessage> messages = call.getArgument(0);
-                    assertThat(messages).containsSubsequence(LlmMessage.user("Включи свет для отдыха"),
-                            LlmMessage.user("Добавь ещё какой-нибудь тихий свет"), LlmMessage.user("Выключи свет"));
-                    var last = json.readTree(messages.get(messages.size() - 2).content());
+                    assertThat(followUp).isEqualTo("Тогда пусть и у дивана будет темно");
+                    assertThat(previousCommands(messages)).containsExactly("Включи свет для отдыха",
+                            "Добавь ещё какой-нибудь тихий свет", "Выключи свет");
+                    var last = json.readTree(messages.getLast().content()).at("/history/2");
                     assertThat(last.at("/executionResult/actions/0/actionCode").asString()).isEqualTo("turn_off");
                     assertThat(last.at("/executionResult/actions/0/entityId").asString()).isEqualTo(KITCHEN_CEILING);
-                    var allowed = candidates(messages).valueStream()
-                            .filter(light -> !light.path("actions").isEmpty()).toList();
-                    assertThat(allowed).hasSize(1);
-                    assertThat(allowed.getFirst().path("entityId").asString()).isEqualTo(KITCHEN);
-                    assertThat(allowed.getFirst().path("actions").valueStream().map(a -> a.path("code").asString()).toList())
-                            .containsExactly("turn_off");
+                    assertThat(ids(candidates(messages))).contains(KITCHEN, KITCHEN_CEILING, BED);
                     return plan(step(KITCHEN, "turn_off", "{}")).replace("Готово", "Торшер тоже погасила.");
                 });
         privateCommand("Включи свет для отдыха");
         when(ha.getStates()).thenReturn(List.of(bedroom, firstDim, second));
         privateCommand("Добавь ещё какой-нибудь тихий свет");
         when(ha.getStates()).thenReturn(List.of(bedroom, firstDim, secondDim));
-        assertThat(privateCommand("Выключи свет")).contains("Лента у телевизора");
+        assertThat(privateCommand("Выключи свет")).contains("Погасила").doesNotContain("Лента у телевизора");
         when(ha.getStates()).thenReturn(List.of(bedroom, firstDim, second));
-        assertThat(privateCommand("Другой тоже")).isEqualTo("Торшер тоже погасила.");
+        assertThat(privateCommand(followUp)).containsIgnoringCase("погасила").doesNotContain("?");
         var order = inOrder(ha);
         order.verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN_CEILING));
         order.verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN));
@@ -300,7 +299,7 @@ class AssistantRoomContextTest {
         when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "set_brightness", "{\"brightness_pct\":40}")))
                 .thenAnswer(call -> {
                     List<LlmMessage> messages = call.getArgument(0);
-                    assertThat(messages).contains(LlmMessage.user("Приглуши подсветку в спальне"));
+                    assertThat(previousCommands(messages)).contains("Приглуши подсветку в спальне");
                     assertThat(ids(candidates(messages))).containsExactly(BED, KITCHEN);
                     assertThat(candidates(messages).get(1).at("/currentValues/brightness_pct").asInt()).isEqualTo(20);
                     return "{\"type\":\"CLARIFICATION\",\"answer\":\"Ты про ленту на кухне?\",\"actions\":[]}";
@@ -308,6 +307,102 @@ class AssistantRoomContextTest {
         privateCommand("Приглуши подсветку в спальне");
         assertThat(privateCommand("Нет, ты не приглушила другой свет")).isEqualTo("Ты про ленту на кухне?");
         verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void aPlaceToReadIsNotRequiredToBeAnExactRoomOrLampName() {
+        when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, state(KITCHEN_CEILING, "off", "Торшер у дивана", 0)));
+        catalog.refresh();
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            assertThat(ids(candidates(call.getArgument(0)))).contains(KITCHEN_CEILING);
+            return plan(step(KITCHEN_CEILING, "set_brightness", "{\"brightness_pct\":35}"));
+        });
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(state(KITCHEN_CEILING, "off", "Торшер у дивана", 0)));
+
+        privateCommand("Хочу почитать на диване");
+
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN_CEILING, "brightness_pct", 35));
+    }
+
+    @Test
+    void aNamedLightMayBeAnExceptionOrSomethingToReplace() {
+        var spots = state(KITCHEN_CEILING, "on", "Верхний свет", 255);
+        when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, spots));
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(spots));
+        catalog.refresh();
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            assertThat(ids(candidates(call.getArgument(0)))).contains(KITCHEN_CEILING, KITCHEN);
+            return plan(step(KITCHEN_CEILING, "turn_off", "{}") + ","
+                    + step(KITCHEN, "set_brightness", "{\"brightness_pct\":15}"));
+        });
+
+        privateCommand("Давай без верхнего света, оставь что-нибудь мягкое");
+
+        verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN_CEILING));
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN, "brightness_pct", 15));
+        verify(ha, times(2)).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void askingForSomethingInsteadOfThePreviousLightKeepsAlternatives() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "turn_on", "{}")))
+                .thenAnswer(call -> {
+                    List<LlmMessage> messages = call.getArgument(0);
+                    assertThat(previousCommands(messages)).contains("Сделай уютно");
+                    assertThat(ids(candidates(messages))).contains(BED, KITCHEN);
+                    return plan(step(BED, "turn_off", "{}") + "," + step(KITCHEN, "turn_on", "{}"));
+                });
+        privateCommand("Сделай уютно");
+        privateCommand("Она бьёт в глаза, замени её чем-нибудь помягче");
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
+    }
+
+    @Test
+    void modelCanRequestAnExplicitBrightnessWhileTurningOnADimmableLight() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(KITCHEN, "turn_on", "{\"brightness_pct\":20}")));
+        privateCommand("Сделай мягкое освещение для отдыха");
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN, "brightness_pct", 20));
+        var result = history.get(new LlmConversationKey(AssistantClientType.TELEGRAM, "1", "1")).getLast().executionResult();
+        assertThat(result.actions().getFirst().actionCode()).isEqualTo("set_brightness");
+    }
+
+    @Test
+    void invalidBrightnessOrUnsupportedTargetCannotBeSmuggledIntoTurnOn() {
+        var socket = state("switch.socket", "off", "Розетка", 0);
+        when(ha.getStates()).thenReturn(List.of(kitchen, socket));
+        catalog.refresh();
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                plan(step(KITCHEN, "turn_on", "{\"brightness_pct\":101}")),
+                plan(step(KITCHEN, "turn_on", "{\"brightness_pct\":0}")),
+                plan(step(KITCHEN, "turn_on", "{\"brightness_pct\":20,\"extra\":1}")),
+                plan(step(socket.entityId(), "turn_on", "{\"brightness_pct\":20}")));
+        for (int i = 0; i < 4; i++) {
+            assertThat(privateCommand("Сделай поуютнее")).contains("Ничего не меняла");
+        }
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void aShortConversationDoesNotEraseWhichLightRinJustChose() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                plan(step(KITCHEN, "set_brightness", "{\"brightness_pct\":20}")),
+                "{\"type\":\"READ\",\"answer\":\"Пожалуйста.\",\"actions\":[]}");
+        privateCommand("Сделай поуютнее");
+        privateCommand("Спасибо");
+        privateCommand("Выключи свет");
+        verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN));
+        verify(ha, never()).callService("light", "turn_off", Map.of("entity_id", BED));
+    }
+
+    @Test
+    void onlyOneLightIsOnSoThereIsNoNeedToAskWhichOne() {
+        when(ha.getStates()).thenReturn(List.of(bedroom, state(KITCHEN, "off", "Лента", 0)));
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            assertThat(ids(candidates(call.getArgument(0)))).containsExactly(BED);
+            return plan(step(BED, "turn_off", "{}"));
+        });
+        privateCommand("Выключи свет");
+        verify(ha).callService("light", "turn_off", Map.of("entity_id", BED));
     }
 
     @Test
@@ -348,7 +443,7 @@ class AssistantRoomContextTest {
         verify(ha, never()).callService(anyString(), anyString(), anyMap());
         when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
             List<LlmMessage> messages = call.getArgument(0);
-            assertThat(messages).contains(LlmMessage.user("Выключи свет"));
+            assertThat(previousCommands(messages)).contains("Выключи свет");
             assertThat(ids(candidates(messages))).containsExactly(BED, KITCHEN);
             return plan(step(BED, "turn_off", "{}") + "," + step(KITCHEN, "turn_off", "{}"))
                     .replace("Готово", "Всё погасила.");
@@ -491,8 +586,9 @@ class AssistantRoomContextTest {
                 .thenReturn("{\"type\":\"CLARIFICATION\",\"answer\":\"" + question + "\",\"actions\":[]}")
                 .thenAnswer(call -> {
                     List<LlmMessage> messages = call.getArgument(0);
-                    assertThat(messages).contains(LlmMessage.user(command));
-                    assertThat(messages.get(2).content()).contains(question);
+                    assertThat(previousCommands(messages)).contains(command);
+                    assertThat(json.readTree(messages.getLast().content()).at("/history/0/assistantResponse/answer").asString())
+                            .isEqualTo(question);
                     assertThat(ids(candidates(messages))).containsExactly(KITCHEN, KITCHEN_CEILING);
                     String actions = step(KITCHEN_CEILING, "turn_on", "{}");
                     if (answer.startsWith("Споты")) {
@@ -513,10 +609,18 @@ class AssistantRoomContextTest {
                 state("light.four", "off", "Люстра", 0), state("light.five", "off", "Бра", 0)));
         catalog.refresh();
 
-        assertThat(handle("Включи свет", "unknown-terminal"))
-                .endsWith("?").doesNotContain("Лента", "Споты", "Люстра", "Бра");
-        verifyNoInteractions(llm);
-        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(state(KITCHEN_CEILING, "off", "Споты", 0)))
+                .thenReturn(Optional.of(state(KITCHEN_CEILING, "on", "Споты", 51)));
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            List<LlmMessage> messages = call.getArgument(0);
+            assertThat(ids(candidates(messages))).hasSize(4);
+            assertThat(messages.getLast().content()).doesNotContain("haService", "haDomain", "defaultPayload");
+            return plan(step(KITCHEN_CEILING, "set_brightness", "{\"brightness_pct\":20}"))
+                    .replace("Готово", "Добавила немного света.");
+        });
+
+        assertThat(handle("Включи свет", "unknown-terminal")).isEqualTo("Добавила немного света.");
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN_CEILING, "brightness_pct", 20));
     }
 
     @Test
@@ -525,10 +629,12 @@ class AssistantRoomContextTest {
         when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, socket));
         when(ha.getState(socket.entityId())).thenReturn(Optional.of(socket));
         catalog.refresh();
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                "{\"type\":\"CLARIFICATION\",\"answer\":\"В какой комнате?\",\"actions\":[]}");
         assertThat(handle("Включи свет", "unknown-terminal")).endsWith("?");
         when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
             List<LlmMessage> messages = call.getArgument(0);
-            assertThat(messages).contains(LlmMessage.user("Включи свет"));
+            assertThat(previousCommands(messages)).contains("Включи свет");
             assertThat(ids(candidates(messages))).containsExactly(socket.entityId());
             return plan(step(socket.entityId(), "turn_on", "{}"));
         });
@@ -554,14 +660,17 @@ class AssistantRoomContextTest {
         when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, ceiling));
         catalog.refresh();
         assertThat(catalog.getEntities().getLast().room()).isEqualTo("Кухня");
-        assertThat(handle("Включи ленту", "unknown-terminal")).contains("Спальня", "Кухня").endsWith("?");
-        verifyNoInteractions(llm);
-        verify(ha, never()).callService(anyString(), anyString(), anyMap());
-
         when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
-            assertThat(ids(candidates(call.getArgument(0)))).containsExactly(KITCHEN);
+            assertThat(ids(candidates(call.getArgument(0)))).containsExactly(BED, KITCHEN);
+            return "{\"type\":\"CLARIFICATION\",\"answer\":\"В какой комнате?\",\"actions\":[]}";
+        }).thenAnswer(call -> {
+            List<LlmMessage> messages = call.getArgument(0);
+            assertThat(previousCommands(messages)).containsExactly("Включи ленту");
+            assertThat(ids(candidates(messages))).containsExactly(KITCHEN, KITCHEN_CEILING);
             return plan(step(KITCHEN, "turn_on", "{}"));
         });
+        assertThat(handle("Включи ленту", "unknown-terminal")).isEqualTo("В какой комнате?");
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
         handle("На кухне", "unknown-terminal");
         verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
     }
@@ -612,8 +721,8 @@ class AssistantRoomContextTest {
                 .thenReturn("{\"type\":\"CLARIFICATION\",\"answer\":\"Уточни комнату.\",\"actions\":[]}")
                 .thenAnswer(call -> {
                     List<LlmMessage> messages = call.getArgument(0);
-                    assertThat(messages).contains(LlmMessage.user("Включи свет для работы"));
-                    assertThat(json.readTree(messages.get(2).content()).path("plan").path("type").asString())
+                    assertThat(previousCommands(messages)).contains("Включи свет для работы");
+                    assertThat(json.readTree(messages.getLast().content()).at("/history/0/assistantResponse/type").asString())
                             .isEqualTo("CLARIFICATION");
                     return plan(step(KITCHEN, "turn_on", "{}"));
                 });
@@ -997,6 +1106,11 @@ class AssistantRoomContextTest {
                 {"entity_id":"%s","state":"%s","attributes":{"friendly_name":"%s",
                  "brightness":%d,"supported_color_modes":["rgb"],"rgb_color":[128,50,12]}}
                 """.formatted(id, state, name, brightness), HomeAssistantState.class);
+    }
+
+    private List<String> previousCommands(List<LlmMessage> messages) {
+        return json.readTree(messages.getLast().content()).path("history").valueStream()
+                .map(turn -> turn.path("userMessage").asString()).toList();
     }
 
     private JsonNode candidates(List<LlmMessage> messages) {
