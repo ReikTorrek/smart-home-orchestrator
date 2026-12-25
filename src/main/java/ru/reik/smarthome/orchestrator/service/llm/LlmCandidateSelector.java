@@ -3,13 +3,15 @@ package ru.reik.smarthome.orchestrator.service.llm;
 import org.springframework.stereotype.Component;
 import ru.reik.smarthome.orchestrator.config.assistant.AssistantContextProperties;
 import ru.reik.smarthome.orchestrator.dto.assistant.AssistantRequest;
-import ru.reik.smarthome.orchestrator.dto.assistant.AssistantResponse;
 import ru.reik.smarthome.orchestrator.dto.assistant.PlanType;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantActionPayload;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationTurn;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmEntityContext;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmExecutionResult;
+import ru.reik.smarthome.orchestrator.dto.llm.LlmPlan;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -32,6 +34,7 @@ public class LlmCandidateSelector {
     private static final Pattern LOCATION_SUFFIX = Pattern.compile("(?:^| )(?:в|на) ((?:[а-я]+ ){0,2}[а-я]{2,}(?:е|ой|ей|у))$");
     private static final String SET_BRIGHTNESS = "set_brightness";
     private static final String BRIGHTNESS_PERCENT = "brightness_pct";
+    private static final Duration LIGHT_FOLLOW_UP = Duration.ofMinutes(5);
 
     private final AssistantContextProperties settings;
 
@@ -90,6 +93,13 @@ public class LlmCandidateSelector {
                 return Selection.reply("Устройство из личного алиаса не найдено в указанной комнате.");
             }
         }
+        boolean switchOffLight = command.matches("(?:(?:рин|пожалуйста) )*(?:выключи|погаси) свет(?: пожалуйста)?");
+        if (switchOffLight && personalTargets.isEmpty() && explicitRooms.isEmpty() && !history.isEmpty()) {
+            Selection followUp = turnOffRecentLights(history.getLast(), scoped);
+            if (followUp != null) {
+                return followUp;
+            }
+        }
         if (compound && !lightingAnswer) {
             return new Selection(scoped, roomHint, null, 0, answeringQuestion || refersToPrevious(command));
         }
@@ -138,7 +148,7 @@ public class LlmCandidateSelector {
         boolean chooseLighting = lightingAnswer || (containsAny(command, "для", "чтобы", "подбери", "выбери", "нибудь", "любой")
                 && named.stream().allMatch(entity -> "light".equals(entity.domain())));
         if (!group && !wholeHouse && !chooseLighting && named.size() > 1) {
-            return Selection.question(clarifyingQuestion(named));
+            return Selection.question(switchOffLight ? "Какой свет погасить?" : clarifyingQuestion(named));
         }
         if (named.size() == 1) {
             String reason = unavailableReason(named.getFirst());
@@ -154,6 +164,35 @@ public class LlmCandidateSelector {
             }
         }
         return new Selection(candidates, roomHint, null, brightnessDirection, answeringQuestion || continuation);
+    }
+
+    private Selection turnOffRecentLights(LlmConversationTurn turn, List<LlmEntityContext> entities) {
+        if (turn.completedAt() == null || turn.completedAt().isBefore(Instant.now().minus(LIGHT_FOLLOW_UP))
+                || turn.executionResult() == null || turn.executionResult().status() != LlmExecutionResult.Status.SUCCESS) {
+            return null;
+        }
+        var ids = turn.assistantResponse().actions().stream()
+                .filter(action -> action.entityId().startsWith("light."))
+                .filter(action -> switch (action.actionCode()) {
+                    case "turn_on", "set_color", "set_effect" -> true;
+                    case SET_BRIGHTNESS -> action.parameters().get(BRIGHTNESS_PERCENT) instanceof Number pct
+                            && pct.doubleValue() > 0;
+                    default -> false;
+                })
+                .map(HomeAssistantActionPayload::entityId).distinct().toList();
+        if (ids.isEmpty()) {
+            return null;
+        }
+        var lights = entities.stream().filter(entity -> ids.contains(entity.entityId())).toList();
+        if (lights.size() != ids.size() || lights.stream().anyMatch(light -> !List.of("on", "off").contains(light.state()))) {
+            return Selection.question("Не вижу, что сейчас с тем светом. Что именно погасить?");
+        }
+        var actions = lights.stream().filter(light -> "on".equals(light.state()))
+                .map(light -> new LlmPlan.Action(light.entityId(), "turn_off", Map.of())).toList();
+        if (actions.isEmpty()) {
+            return Selection.reply("Тот свет уже погашен.");
+        }
+        return new Selection(lights, null, new LlmPlan(PlanType.ACTION, "Погасила тот самый свет.", actions), 0, false);
     }
 
     private List<String> aliasTargets(String search, Map<String, String> aliases) {
@@ -330,14 +369,14 @@ public class LlmCandidateSelector {
                 .collect(Collectors.joining(" "));
     }
 
-    public record Selection(List<LlmEntityContext> entities, String roomHint, AssistantResponse reply, int brightnessDirection,
+    public record Selection(List<LlmEntityContext> entities, String roomHint, LlmPlan plan, int brightnessDirection,
                             boolean useHistory) {
         private static Selection reply(String reply) {
-            return new Selection(List.of(), null, AssistantResponse.text(reply), 0, false);
+            return new Selection(List.of(), null, new LlmPlan(PlanType.READ, reply, List.of()), 0, false);
         }
 
         private static Selection question(String question) {
-            return new Selection(List.of(), null, AssistantResponse.clarification(question), 0, false);
+            return new Selection(List.of(), null, new LlmPlan(PlanType.CLARIFICATION, question, List.of()), 0, false);
         }
 
         public boolean accepts(List<HomeAssistantActionPayload> actions) {

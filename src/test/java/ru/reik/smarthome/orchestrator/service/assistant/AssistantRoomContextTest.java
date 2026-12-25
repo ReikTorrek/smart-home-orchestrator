@@ -31,6 +31,7 @@ import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantRoomMetadat
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantState;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmMessage;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationKey;
+import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationTurn;
 import ru.reik.smarthome.orchestrator.security.AssistantApiTokenFilter;
 import ru.reik.smarthome.orchestrator.service.CatalogService;
 import ru.reik.smarthome.orchestrator.service.assistant.client.*;
@@ -117,7 +118,7 @@ class AssistantRoomContextTest {
                 new LlmContextService(catalog, ha, new LlmCandidateSelector(settings), liveStates),
                 new LlmEnvironmentContextService(settings), history, metrics, Optional.of(memory), Optional.empty());
         orchestrator = new AssistantOrchestratorService(
-                new AssistantActionExecutor(new HomeAssistantActionService(ha, catalog, validator, metrics)),
+                new AssistantActionExecutor(new HomeAssistantActionService(ha, catalog, validator, metrics, liveStates)),
                 new AssistantRequestHandlerRegistry(List.of(new VoiceAssistantRequestHandler(new VoiceService(planner)),
                         new TelegramAssistantRequestHandler(new CommandService(catalog, json, planner, Optional.of(memory))))),
                 new LlmExecutionResultMapper(), history, metrics);
@@ -161,7 +162,7 @@ class AssistantRoomContextTest {
         voice.perform(post(VOICE_URL).header("Authorization", "Bearer test-token")
                         .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(
                                 Map.of("text", command, "conversationId", "dialog", "clientId", "bed-terminal"))))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.text").value("Home Assistant принял команду. Состояние подтверждено."));
+                .andExpect(status().isOk()).andExpect(jsonPath("$.text").value("Готово"));
         verify(ha).callService("light", "turn_on", Map.of("entity_id", target));
         verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
     }
@@ -196,9 +197,158 @@ class AssistantRoomContextTest {
             assertThat(ids(candidates(call.getArgument(0)))).containsExactly(BED, KITCHEN);
             return plan(step(BED, "turn_off", "{}") + "," + step(KITCHEN, "turn_off", "{}"));
         });
-        assertThat(handle(command, "bed-terminal")).contains("Home Assistant принял команд: 2");
+        assertThat(handle(command, "bed-terminal")).contains("пока не вижу").doesNotContain("Готово");
         verify(ha).callService("light", "turn_off", Map.of("entity_id", BED));
         verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN));
+    }
+
+    @Test
+    void telegramKeepsRinsReplyOnlyWhenTheLightingReallyMatches() {
+        String reply = "Свет приглушила. А теперь и ты сбавь обороты.";
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                plan(step(BED, "set_brightness", "{\"brightness_pct\":20}")).replace("Готово", reply));
+        when(ha.getState(BED)).thenReturn(Optional.of(bedroom))
+                .thenReturn(Optional.of(state(BED, "on", "Подсветка", 51)));
+
+        assertThat(privateCommand("Включи свет для отдыха")).isEqualTo(reply);
+        assertThat(history.get(new LlmConversationKey(AssistantClientType.TELEGRAM, "1", "1"))
+                .getLast().assistantResponse().answer()).isEqualTo(reply);
+        verify(llm).chat(anyList(), eq(0));
+    }
+
+    @Test
+    void telegramTurnsOffOnlyTheLightRinJustChoseEvenIfConfirmationWasLate() {
+        var spots = state(KITCHEN_CEILING, "off", "Споты", 0);
+        when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, spots, state("light.four", "off", "Бра", 0)));
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(spots));
+        catalog.refresh();
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(KITCHEN_CEILING, "set_brightness", "{\"brightness_pct\":20}")));
+        String first = privateCommand("Включи свет для отдыха");
+
+        var lit = state(KITCHEN_CEILING, "on", "Споты", 51);
+        when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, lit));
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(lit)).thenReturn(Optional.of(spots));
+        assertThat(privateCommand("Выключи свет")).contains("Погасила").doesNotContain("?", "light.", "turn_off");
+        assertThat(first).contains("20%", "пока").doesNotContain("Готово", "Home Assistant", "light.", "set_brightness");
+        verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN_CEILING));
+        verify(ha, times(2)).callService(anyString(), anyString(), anyMap());
+        verify(llm).chat(anyList(), eq(0));
+    }
+
+    @Test
+    void ambiguousSwitchOffAsksAndKeepsTheWholeLightAnswer() {
+        when(ha.getState(BED)).thenReturn(Optional.of(bedroom))
+                .thenReturn(Optional.of(state(BED, "off", "Подсветка", 0)));
+        assertThat(privateCommand("Выключи свет")).isEqualTo("Какой свет погасить?");
+        verifyNoInteractions(llm);
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            List<LlmMessage> messages = call.getArgument(0);
+            assertThat(messages).contains(LlmMessage.user("Выключи свет"));
+            assertThat(ids(candidates(messages))).containsExactly(BED, KITCHEN);
+            return plan(step(BED, "turn_off", "{}") + "," + step(KITCHEN, "turn_off", "{}"))
+                    .replace("Готово", "Всё погасила.");
+        });
+        assertThat(privateCommand("Весь свет")).contains("Один светильник погас", "второй")
+                .doesNotContain("Всё погасила", "Home Assistant", "light.", "turn_off");
+        verify(ha, times(2)).callService(eq("light"), eq("turn_off"), anyMap());
+    }
+
+    @Test
+    void newerLightingEventConfirmsAChangeWhenTheFirstReadStillHasTheOldBrightness() {
+        var time = java.time.OffsetDateTime.now();
+        var old = new HomeAssistantState(BED, "on", bedroom.attributes(), time, time);
+        var dimmed = state(BED, "on", "Подсветка", 51);
+        liveStates.initialize(new HomeAssistantState[]{old, kitchen});
+        when(ha.getState(BED)).thenReturn(Optional.of(old)).thenAnswer(call -> {
+            liveStates.update(BED, new HomeAssistantState(BED, "on", dimmed.attributes(), time, time.plusSeconds(1)));
+            return Optional.of(old);
+        });
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                plan(step(BED, "set_brightness", "{\"brightness_pct\":20}")).replace("Готово", "Приглушила. Отдыхай."));
+        assertThat(privateCommand("Включи свет для отдыха")).isEqualTo("Приглушила. Отдыхай.");
+        var turn = history.get(new LlmConversationKey(AssistantClientType.TELEGRAM, "1", "1")).getLast();
+        assertThat(turn.executionResult().actions().getFirst().after().brightnessPct()).isEqualTo(20);
+        verify(ha, times(2)).getState(BED);
+        verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void staleLightingEventCannotConfirmTheNewCommand() {
+        var time = java.time.OffsetDateTime.now();
+        var current = new HomeAssistantState(BED, "on", bedroom.attributes(), time, time);
+        var old = state(BED, "on", "Подсветка", 51);
+        liveStates.initialize(new HomeAssistantState[]{new HomeAssistantState(BED, "on", old.attributes(),
+                time.minusMinutes(1), time.minusMinutes(1)), kitchen});
+        when(ha.getState(BED)).thenReturn(Optional.of(current));
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "set_brightness", "{\"brightness_pct\":20}")));
+        assertThat(privateCommand("Включи свет для отдыха")).contains("пока не вижу").doesNotContain("Готово");
+        verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void oldHistoryDoesNotAuthorizeAnImplicitSwitchOff() {
+        var key = new LlmConversationKey(AssistantClientType.TELEGRAM, "1", "1");
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "turn_on", "{}")));
+        privateCommand("Включи свет для отдыха");
+        var turn = history.get(key).getLast();
+        var legacy = json.valueToTree(turn).asObject();
+        legacy.remove("completedAt");
+        for (var stale : List.of(json.treeToValue(legacy, LlmConversationTurn.class),
+                new LlmConversationTurn(turn.userMessage(), turn.assistantResponse(), turn.executionResult(), Instant.EPOCH))) {
+            history.append(key, stale);
+            assertThat(privateCommand("Выключи свет")).endsWith("?");
+        }
+        verify(ha, never()).callService(anyString(), eq("turn_off"), anyMap());
+        verify(llm).chat(anyList(), eq(0));
+    }
+
+    @Test
+    void explicitRoomAndWholeHouseOverrideTheLastSelectedLighting() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                plan(step(BED, "turn_on", "{}")),
+                plan(step(KITCHEN, "turn_off", "{}")),
+                plan(step(BED, "turn_on", "{}")),
+                plan(step(KITCHEN, "turn_off", "{}") + "," + step(BED, "turn_off", "{}")));
+        privateCommand("Включи свет для отдыха");
+        privateCommand("Выключи свет на кухне");
+        privateCommand("Включи свет для отдыха");
+        privateCommand("Выключи весь свет");
+        verify(ha, times(2)).callService("light", "turn_off", Map.of("entity_id", KITCHEN));
+        verify(ha, times(1)).callService("light", "turn_off", Map.of("entity_id", BED));
+    }
+
+    @Test
+    void switchOffKeepsTheWholeRecentGroupButNeverAnUnrelatedLamp() {
+        var spots = state(KITCHEN_CEILING, "on", "Споты", 51);
+        when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, spots));
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(spots));
+        catalog.refresh();
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(KITCHEN, "turn_on", "{}")
+                + "," + step(KITCHEN_CEILING, "set_brightness", "{\"brightness_pct\":20}")));
+        privateCommand("Включи свет для отдыха на кухне");
+        privateCommand("Рин, погаси свет, пожалуйста.");
+
+        verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN));
+        verify(ha).callService("light", "turn_off", Map.of("entity_id", KITCHEN_CEILING));
+        verify(ha, times(2)).callService(anyString(), eq("turn_off"), anyMap());
+        verify(llm).chat(anyList(), eq(0));
+    }
+
+    @Test
+    void verifiedActionDoesNotEchoTechnicalPlanText() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "turn_on", "{}"))
+                .replace("Готово", BED + " → turn_on"));
+        assertThat(privateCommand("Включи ленту в спальне")).isEqualTo("Включила.");
+    }
+
+    @Test
+    void anUncertainWriteIsNotAnImplicitSwitchOffTarget() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "turn_on", "{}")));
+        doThrow(new ResourceAccessException("timeout")).when(ha).callService(anyString(), anyString(), anyMap());
+        privateCommand("Включи свет для отдыха");
+        assertThat(privateCommand("Погаси свет")).endsWith("?");
+        verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
     }
 
     @Test
@@ -217,7 +367,7 @@ class AssistantRoomContextTest {
 
         TelegramClient telegram = pollTelegram(Map.of("text", command));
 
-        verify(telegram).sendMessage(eq(1L), contains("Home Assistant принял команду"));
+        verify(telegram).sendMessage(eq(1L), contains("80%"));
         verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN_CEILING, "brightness_pct", 80));
         verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
     }
@@ -248,7 +398,7 @@ class AssistantRoomContextTest {
                 });
 
         assertThat(handle(command, "bed-terminal")).isEqualTo(question);
-        assertThat(handle(answer, "bed-terminal")).contains("Home Assistant принял");
+        assertThat(handle(answer, "bed-terminal")).contains("пока не вижу").doesNotContain("Готово");
         verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN_CEILING));
         verify(ha, times(answer.startsWith("Споты") ? 1 : 0)).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
     }
@@ -279,7 +429,7 @@ class AssistantRoomContextTest {
             return plan(step(socket.entityId(), "turn_on", "{}"));
         });
 
-        assertThat(handle("Рин, пожалуйста, включи розетку", "unknown-terminal")).contains("Home Assistant принял");
+        assertThat(handle("Рин, пожалуйста, включи розетку", "unknown-terminal")).contains("пока не вижу").doesNotContain("Готово");
         verify(ha).callService("switch", "turn_on", Map.of("entity_id", socket.entityId()));
     }
 
@@ -290,7 +440,7 @@ class AssistantRoomContextTest {
                 .thenReturn(plan(step(KITCHEN, "turn_on", "{}") + "," + step(BED, "turn_on", "{}")));
 
         assertThat(handle("Включи свет на кухне для чтения", "bed-terminal")).endsWith("?");
-        assertThat(handle("Выбери сама", "bed-terminal")).contains("некорректный план");
+        assertThat(handle("Выбери сама", "bed-terminal")).contains("не уверена", "Ничего не меняла");
         verify(ha, never()).callService(anyString(), anyString(), anyMap());
     }
 
@@ -348,7 +498,7 @@ class AssistantRoomContextTest {
             assertThat(candidates(call.getArgument(0)).get(0).path("room").isString()).isFalse();
             return plan(step(BED, "turn_on", "{}"));
         });
-        assertThat(handle("Включи ленту за монитором", "unknown-terminal")).contains("Состояние подтверждено");
+        assertThat(handle("Включи ленту за монитором", "unknown-terminal")).isEqualTo("Готово");
         verify(ha).callService("light", "turn_on", Map.of("entity_id", BED));
     }
 
@@ -374,7 +524,7 @@ class AssistantRoomContextTest {
         when(llm.chat(anyList(), eq(0))).thenReturn("""
                 {"type":"%s","answer":"Включаю","actions":[%s]}
                 """.formatted(type, step(KITCHEN, "turn_on", "{}")));
-        assertThat(handle("Включи ленту на кухне", "bed-terminal")).contains("некорректный план");
+        assertThat(handle("Включи ленту на кухне", "bed-terminal")).contains("не уверена", "Ничего не меняла");
         verify(ha, never()).callService(anyString(), anyString(), anyMap());
     }
 
@@ -386,7 +536,7 @@ class AssistantRoomContextTest {
                 "{\"type\":\"ACTION\",\"answer\":\"Всё выключено.\",\"actions\":[]}");
         assertThat(handle("Свет включён?", "bed-terminal")).isEqualTo("Свет включён.");
         assertThat(handle("Предложи правило", "bed-terminal")).contains("Черновик", "Выключать свет вечером");
-        assertThat(handle("Выключи свет", "bed-terminal")).contains("некорректный план");
+        assertThat(handle("Выключи свет", "bed-terminal")).contains("не уверена", "Ничего не меняла");
         verify(ha, never()).callService(anyString(), anyString(), anyMap());
     }
 
@@ -399,7 +549,7 @@ class AssistantRoomContextTest {
                 valid.replace("\"type\"", "\"type\":\"READ\",\"type\""),
                 valid.replace("\"type\"", "\"extra\":true,\"type\""))) {
             when(llm.chat(anyList(), eq(0))).thenReturn(invalid);
-            assertThat(handle("Переключи ленту", "bed-terminal")).as(invalid).contains("некорректный план");
+            assertThat(handle("Переключи ленту", "bed-terminal")).as(invalid).contains("не уверена", "Ничего не меняла");
         }
         verify(ha, never()).callService(anyString(), anyString(), anyMap());
     }
@@ -407,7 +557,7 @@ class AssistantRoomContextTest {
     @Test
     void rejectsAnyPlanTargetOutsideTheCurrentCandidateList() {
         when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "turn_on", "{}") + "," + step(KITCHEN, "turn_on", "{}")));
-        assertThat(handle("Включи ленту", "bed-terminal")).contains("некорректный план");
+        assertThat(handle("Включи ленту", "bed-terminal")).contains("не уверена", "Ничего не меняла");
         verify(ha, never()).callService(anyString(), anyString(), anyMap());
     }
 
@@ -475,7 +625,7 @@ class AssistantRoomContextTest {
         });
         var request = new AssistantRequest(AssistantClientType.AUDIO, "dialog", "Включи рабочий свет",
                 "bed-terminal", null, Instant.MAX, "1");
-        assertThat(orchestrator.handle(request).answer()).contains("Состояние подтверждено");
+        assertThat(orchestrator.handle(request).answer()).isEqualTo("Готово");
         verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
         assertThat(catalog.getEntities().getLast().aliases()).doesNotContain("рабочий свет");
     }
@@ -564,7 +714,7 @@ class AssistantRoomContextTest {
                     {"version":"1.0", "session":{"session_id":"fixture", "skill_id":"test-skill", "message_id":1},
                      "request":{"type":"SimpleUtterance", "command":"Переключи ленту на кухне"}}
                     """)).andExpect(status().isOk())
-                    .andExpect(jsonPath("$.response.text").value(org.hamcrest.Matchers.containsString("неизвестен")));
+                    .andExpect(jsonPath("$.response.text").value(org.hamcrest.Matchers.containsString("Не знаю, дошла ли команда")));
         }
         verify(ha).callService(anyString(), anyString(), anyMap());
         verify(llm).chat(anyList(), eq(0));
@@ -589,7 +739,7 @@ class AssistantRoomContextTest {
         when(ha.getState(BED)).thenReturn(Optional.of(bedroom))
                 .thenReturn(Optional.of(state(BED, "on", "Лента", 153)));
 
-        assertThat(handle("Установи яркость ленты 60", "bed-terminal")).contains("Состояние подтверждено");
+        assertThat(handle("Установи яркость ленты 60", "bed-terminal")).isEqualTo("Готово");
         var calls = inOrder(ha);
         calls.verify(ha).getState(BED);
         calls.verify(ha).callService("light", "turn_on", Map.of("entity_id", BED, "brightness_pct", 60));
@@ -612,7 +762,7 @@ class AssistantRoomContextTest {
             default -> Optional.of(bedroom);
         });
         assertThat(handle("Установи яркость ленты 60", "bed-terminal"))
-                .contains("Home Assistant принял команду", "Состояние не подтверждено").doesNotContain("Готово");
+                .contains("60%", "пока не вижу").doesNotContain("Готово");
         var result = history.get(new LlmConversationKey(AssistantClientType.AUDIO, "dialog")).getLast().executionResult();
         var saved = json.valueToTree(result).path("actions").get(0);
         assertThat(saved.path("before").path("brightnessPct").asInt()).isEqualTo(40);
@@ -628,7 +778,7 @@ class AssistantRoomContextTest {
     void aTimeoutDuringDispatchIsUnknownAndNeverRetried() {
         doThrow(new ResourceAccessException("timeout")).when(ha).callService(anyString(), anyString(), anyMap());
         var request = new AssistantRequest(AssistantClientType.TELEGRAM, "chat", "/ha_do light.one toggle", null);
-        assertThat(orchestrator.handle(request).answer()).contains("Результат команды неизвестен");
+        assertThat(orchestrator.handle(request).answer()).contains("Не знаю, дошла ли команда");
         var result = history.get(new LlmConversationKey(AssistantClientType.TELEGRAM, "chat")).getLast().executionResult();
         assertThat(json.valueToTree(result).path("actions").get(0).path("status").asString()).isEqualTo("UNKNOWN");
         var saved = json.valueToTree(result).path("actions").get(0);
@@ -645,19 +795,19 @@ class AssistantRoomContextTest {
         when(ha.getState("scene.test")).thenReturn(Optional.of(scene));
         catalog.refresh();
         var request = new AssistantRequest(AssistantClientType.TELEGRAM, "chat", "/ha_do scene.test activate", null);
-        assertThat(orchestrator.handle(request).answer()).contains("принял команду").doesNotContain("Состояние");
+        assertThat(orchestrator.handle(request).answer()).contains("Отправила команду на запуск сцены").doesNotContain("Запустила");
         verify(ha).getState("scene.test");
         verify(ha).callService("scene", "turn_on", Map.of("entity_id", "scene.test"));
     }
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
-            "toggle | off | Состояние подтверждено",
-            "toggle | on | Состояние не подтверждено",
-            "set_brightness {\"brightness_pct\":0} | off | Состояние подтверждено",
-            "set_color {\"rgb_color\":[128,50,12],\"brightness_pct\":40} | on | Состояние подтверждено",
-            "set_color {\"rgb_color\":[128,50,12],\"brightness_pct\":70} | on | Состояние не подтверждено",
-            "set_color {\"rgb_color\":[0,50,12]} | on | Состояние не подтверждено"
+            "toggle | off | Переключила.",
+            "toggle | on | пока не вижу результата",
+            "set_brightness {\"brightness_pct\":0} | off | Выставила яркость на 0%.",
+            "set_color {\"rgb_color\":[128,50,12],\"brightness_pct\":40} | on | Поменяла цвет.",
+            "set_color {\"rgb_color\":[128,50,12],\"brightness_pct\":70} | on | пока не вижу результата",
+            "set_color {\"rgb_color\":[0,50,12]} | on | пока не вижу результата"
     })
     void directCommandsCheckTheRequestedState(String command, String after, String expected) {
         when(ha.getState(BED)).thenReturn(Optional.of(bedroom))
@@ -683,15 +833,15 @@ class AssistantRoomContextTest {
         String expected = switch (failure) {
             case "ha" -> {
                 when(ha.getStates()).thenThrow(new RestClientException("Unavailable"));
-                yield "Не удалось получить данные из Home Assistant.";
+                yield "Не смогла узнать, что сейчас с устройствами. Ничего не меняла.";
             }
             case "model" -> {
                 when(llm.chat(anyList(), eq(0))).thenThrow(new IllegalStateException("Unavailable"));
-                yield "Не удалось получить ответ от модели.";
+                yield "Не смогла обработать просьбу. Попробуем чуть позже?";
             }
             default -> {
                 when(llm.chat(anyList(), eq(0))).thenReturn("{\"answer\":\"Всё выключено\"}");
-                yield "Модель вернула некорректный план.";
+                yield "Я не уверена, что правильно тебя поняла. Ничего не меняла.";
             }
         };
         String command = "Включи ленту на кухне";

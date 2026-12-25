@@ -28,6 +28,15 @@ public class AssistantActionExecutor {
             results.add(execute(action, deadline));
         }
 
+        // Share one grace period across the plan so a slow lamp cannot delay the next command.
+        Instant until = Instant.now().plusMillis(350);
+        Instant limit = until.isBefore(deadline) ? until : deadline;
+        try {
+            results.replaceAll(result -> result.status() == ActionExecutionResult.Status.UNCONFIRMED
+                    ? homeAssistantActionService.confirmFromEvents(result, limit) : result);
+        } catch (RuntimeException exception) {
+            log.warn("Could not verify accepted actions from HA events", exception);
+        }
         return new ActionExecutionReport(results);
     }
 

@@ -24,17 +24,20 @@ public class HomeAssistantActionService {
     private final CatalogService catalogService;
     private final HomeAssistantActionValidator actionValidator;
     private final MeterRegistry metrics;
+    private final LiveStates liveStates;
 
     public HomeAssistantActionService(
             HomeAssistantClient homeAssistantClient,
             CatalogService catalogService,
             HomeAssistantActionValidator actionValidator,
-            MeterRegistry metrics
+            MeterRegistry metrics,
+            LiveStates liveStates
     ) {
         this.homeAssistantClient = homeAssistantClient;
         this.catalogService = catalogService;
         this.actionValidator = actionValidator;
         this.metrics = metrics;
+        this.liveStates = liveStates;
     }
 
     public ActionExecutionResult execute(HomeAssistantActionPayload payload, Instant deadline) {
@@ -67,7 +70,7 @@ public class HomeAssistantActionService {
         try {
             homeAssistantClient.callService(action.haDomain(), action.haService(), requestBody);
         } catch (HttpClientErrorException exception) {
-            return new ActionExecutionResult(payload, Status.REJECTED, "Home Assistant отклонил команду.", initial, null);
+            return new ActionExecutionResult(payload, Status.REJECTED, "Команду отклонили.", initial, null);
         } catch (RestClientException exception) {
             return new ActionExecutionResult(payload, Status.UNKNOWN,
                     "Результат команды неизвестен. Home Assistant не подтвердил приём.", initial, null);
@@ -98,6 +101,18 @@ public class HomeAssistantActionService {
             // HA already acknowledged the write. A failed read must never trigger a retry.
             return new ActionExecutionResult(payload, Status.UNCONFIRMED, null, before, null);
         }
+    }
+
+    public ActionExecutionResult confirmFromEvents(ActionExecutionResult result, Instant until) {
+        if (result.after() == null || result.after().lastUpdated() == null) {
+            return result;
+        }
+        return liveStates.await(result.payload().entityId(), until, state ->
+                        state.lastUpdated() != null && state.lastUpdated().isAfter(result.after().lastUpdated())
+                                && state.actionUnavailableReason() == null && matches(result.payload(), result.before(), state))
+                .map(state -> new ActionExecutionResult(result.payload(), Status.VERIFIED, null,
+                        result.before(), DeviceSnapshot.from(state)))
+                .orElse(result);
     }
 
     private boolean matches(HomeAssistantActionPayload payload, DeviceSnapshot before, HomeAssistantState after) {

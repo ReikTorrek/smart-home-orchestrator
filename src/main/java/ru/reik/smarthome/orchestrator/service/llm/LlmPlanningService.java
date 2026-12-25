@@ -83,8 +83,9 @@ public class LlmPlanningService {
                 : memory.map(store -> store.get(request.userId())).orElse(UserFactStore.Facts.EMPTY);
         LlmCandidateSelector.Selection selection = metrics.timer("assistant.stage", "stage", "context")
                 .record(() -> llmContextService.resolve(request, history, facts.aliases()));
-        if (selection.reply() != null) {
-            return AssistantHandlerResult.save(selection.reply());
+        if (selection.plan() != null) {
+            return AssistantHandlerResult.save(metrics.timer("assistant.stage", "stage", "validation")
+                    .record(() -> planMapper.map(selection.plan(), selection.entities())));
         }
 
         LlmEnvironmentContext envContext = environmentContextService.getCurrent();
@@ -97,7 +98,7 @@ public class LlmPlanningService {
             responseJson = metrics.timer("assistant.stage", "stage", "model").record(() -> llmClient.chat(messages, 0));
         } catch (RuntimeException exception) {
             log.warn("Could not get a response from the planning model", exception);
-            return AssistantHandlerResult.skip(AssistantResponse.text("Не удалось получить ответ от модели."));
+            return AssistantHandlerResult.skip(AssistantResponse.text("Не смогла обработать просьбу. Попробуем чуть позже?"));
         }
         try {
             AssistantResponse response = metrics.timer("assistant.stage", "stage", "validation")
@@ -105,7 +106,7 @@ public class LlmPlanningService {
             return AssistantHandlerResult.save(response);
         } catch (RuntimeException exception) {
             log.warn("Could not parse or validate the action plan", exception);
-            return AssistantHandlerResult.skip(AssistantResponse.text("Модель вернула некорректный план."));
+            return AssistantHandlerResult.skip(AssistantResponse.text("Я не уверена, что правильно тебя поняла. Ничего не меняла."));
         }
     }
 

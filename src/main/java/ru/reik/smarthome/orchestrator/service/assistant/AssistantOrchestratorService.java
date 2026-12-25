@@ -14,7 +14,8 @@ import ru.reik.smarthome.orchestrator.service.llm.LlmExecutionResultMapper;
 import ru.reik.smarthome.orchestrator.service.llm.context.LlmConversationStore;
 
 import java.util.List;
-import java.util.stream.Collectors;
+
+import static ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionResult.Status.*;
 
 @Service
 public class AssistantOrchestratorService {
@@ -53,17 +54,17 @@ public class AssistantOrchestratorService {
             result = handler.handle(request);
         } catch (RestClientException exception) {
             log.warn("Home Assistant request failed before execution", exception);
-            return AssistantResponse.text("Не удалось получить данные из Home Assistant.");
+            return AssistantResponse.text("Не смогла узнать, что сейчас с устройствами. Ничего не меняла.");
         } catch (RuntimeException exception) {
             log.error("Assistant request failed before execution", exception);
-            return AssistantResponse.text("Не удалось подготовить ответ на команду.");
+            return AssistantResponse.text("Что-то у меня не сложилось. Попробуем ещё раз?");
         }
 
         ActionExecutionReport report = result.response().type() == PlanType.ACTION
                 ? metrics.timer("assistant.stage", "stage", "execution")
                         .record(() -> assistantActionExecutor.executeAll(result.response().actions(), request.deadline()))
                 : new ActionExecutionReport(List.of());
-        AssistantResponse response = buildResultResponse(request.clientType(), report, result.response());
+        AssistantResponse response = buildResultResponse(report, result.response());
         if (result.policy() == ConversationPolicy.SAVE) {
             try {
                 saveConversationTurn(request, response, report);
@@ -88,49 +89,85 @@ public class AssistantOrchestratorService {
                 ));
     }
 
-    private AssistantResponse buildResultResponse(
-            AssistantClientType clientType, ActionExecutionReport report, AssistantResponse plan
-    ) {
-        if (report.results().isEmpty()) {
+    private AssistantResponse buildResultResponse(ActionExecutionReport report, AssistantResponse plan) {
+        var results = report.results();
+        if (results.isEmpty()) {
             return plan;
         }
-        String answer;
-        if (report.results().size() == 1 && report.isSuccessful()) {
-            var result = report.results().getFirst();
-            answer = "Home Assistant принял команду." + switch (result.status()) {
-                case VERIFIED -> " Состояние подтверждено.";
-                case UNCONFIRMED -> " Состояние не подтверждено.";
-                default -> "";
-            };
-            if (clientType == AssistantClientType.TELEGRAM) {
-                answer += "\n%s → %s".formatted(result.payload().entityId(), result.payload().actionCode());
-            }
-        } else {
-            answer = "Home Assistant принял команд: %d.".formatted(report.successCount());
-            if (report.hasSuccesses()) {
-                long verified = report.results().stream()
-                        .filter(result -> result.status() == ActionExecutionResult.Status.VERIFIED).count();
-                answer += " Состояние подтверждено для %d из %d.".formatted(verified, report.successCount());
-            }
+        long verified = results.stream().filter(result -> result.status() == VERIFIED).count();
+        if (verified == results.size() && hasSpokenAnswer(plan)) {
+            return plan;
         }
-        if (report.hasFailures()) {
-            answer += "\nПриём не подтверждён для команд: %d.\n%s".formatted(report.failureCount(), formatFailures(report));
-        }
+        String answer = results.size() == 1 ? describe(results.getFirst()) : describeGroup(results, verified);
         return AssistantResponse.withActions(answer, plan.actions());
     }
 
-    private String formatFailures(ActionExecutionReport report) {
-        return report.results().stream()
-                .filter(result -> !result.success())
-                .map(this::formatFailure)
-                .collect(Collectors.joining("\n"));
+    private boolean hasSpokenAnswer(AssistantResponse plan) {
+        String text = plan.answer();
+        return !text.isBlank() && !text.contains("Home Assistant") && plan.actions().stream()
+                .noneMatch(action -> text.contains(action.entityId()) || text.contains(action.actionCode()));
     }
 
-    private String formatFailure(ActionExecutionResult result) {
-        return "- %s → %s: %s".formatted(
-                result.payload().entityId(),
-                result.payload().actionCode(),
-                result.error()
-        );
+    private String describe(ActionExecutionResult result) {
+        var action = result.payload();
+        return switch (result.status()) {
+            case VERIFIED -> switch (action.actionCode()) {
+                case "turn_on" -> "Включила.";
+                case "turn_off" -> "Выключила.";
+                case "toggle" -> "Переключила.";
+                case "set_color" -> "Поменяла цвет.";
+                case "set_brightness" -> "Выставила яркость на " + action.parameters().get("brightness_pct") + "%.";
+                default -> "Готово.";
+            };
+            case ACCEPTED -> action.entityId().startsWith("scene.")
+                    ? "Отправила команду на запуск сцены." : "Команду отправила, но проверить не успела.";
+            case UNCONFIRMED -> switch (action.actionCode()) {
+                case "set_brightness" -> "Попросила выставить яркость на " + action.parameters().get("brightness_pct")
+                        + "%, но пока не вижу, получилось ли.";
+                case "turn_off" -> "Попробовала выключить, но пока не вижу, получилось ли.";
+                case "turn_on" -> "Попробовала включить, но пока не вижу, получилось ли.";
+                default -> "Команду отправила, но пока не вижу результата.";
+            };
+            case UNKNOWN -> "Не знаю, дошла ли команда. На всякий случай не повторяла.";
+            case REJECTED -> "Не смогла выполнить просьбу. " + result.error();
+        };
+    }
+
+    private String describeGroup(List<ActionExecutionResult> results, long verified) {
+        int total = results.size();
+        if (verified == total) {
+            return "Всё сделала.";
+        }
+        if (total == 2 && verified == 1 && results.stream().allMatch(result ->
+                result.payload().entityId().startsWith("light.") && result.payload().actionCode().equals("turn_off"))) {
+            var other = results.stream().filter(result -> result.status() != VERIFIED).findFirst().orElseThrow();
+            return "Один светильник погас. " + switch (other.status()) {
+                case UNKNOWN -> "Не знаю, дошла ли команда до второго.";
+                case REJECTED -> "Второй выключить не смогла.";
+                default -> "А вот за второй пока не поручусь.";
+            };
+        }
+        long rejected = results.stream().filter(result -> result.status() == REJECTED).count();
+        long unknown = results.stream().filter(result -> result.status() == UNKNOWN).count();
+        long pending = total - verified - rejected - unknown;
+        if (pending == total) {
+            return "Отправила команды, но пока не вижу, всё ли сработало.";
+        }
+        if (unknown == total) {
+            return "Не знаю, дошли ли команды. На всякий случай не повторяла.";
+        }
+        if (rejected == total) {
+            return "Не смогла выполнить ни одной команды.";
+        }
+        String answer = verified > 0 ? "Точно сработало %d из %d.".formatted(verified, total) : "";
+        if (rejected > 0) {
+            answer += " Не смогла выполнить %d из %d.".formatted(rejected, total);
+        }
+        if (unknown > 0) {
+            answer += " Не знаю, все ли команды дошли.";
+        } else if (pending > 0) {
+            answer += " За остальное пока не поручусь.";
+        }
+        return answer.strip();
     }
 }

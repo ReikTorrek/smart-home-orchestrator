@@ -57,7 +57,7 @@ class AssistantOrchestratorServiceTest {
     void returnsAnAnswerWhenContextCannotBeLoaded() {
         when(handler.handle(request)).thenThrow(new ResourceAccessException("HA timeout"));
 
-        assertThat(orchestrator().handle(request).answer()).contains("Home Assistant");
+        assertThat(orchestrator().handle(request).answer()).contains("Не смогла узнать", "Ничего не меняла");
         verifyNoInteractions(actions, history);
     }
 
@@ -71,8 +71,8 @@ class AssistantOrchestratorServiceTest {
         doThrow(new IllegalStateException("Cannot write history")).when(history).append(any(), any());
 
         assertThat(orchestrator().handle(request).answer())
-                .contains("Home Assistant принял команд: 1", "Результат команды неизвестен", "light.second")
-                .doesNotContain("Всё выключено");
+                .contains("Один светильник погас", "Не знаю, дошла ли команда до второго")
+                .doesNotContain("Всё выключено", "light.", "turn_off");
         verify(actions).execute(first, Instant.MAX);
         verify(actions).execute(second, Instant.MAX);
     }
