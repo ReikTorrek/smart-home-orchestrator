@@ -11,6 +11,18 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: rin_test
+          POSTGRES_USER: rin_test
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U rin_test -d rin_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -19,6 +31,9 @@ jobs:
           java-version: "21"
           cache: gradle
       - run: ./gradlew build
+        env:
+          RIN_TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/rin_test
+          RIN_TEST_DB_PASSWORD: ${{ github.run_id }}
 
       - name: Configure SSH
         if: github.event_name == 'workflow_dispatch'

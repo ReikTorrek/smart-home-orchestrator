@@ -10,8 +10,6 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class InMemoryLlmConversationStore implements LlmConversationStore {
 
-    private static final int MAX_TURNS = 6;
-
     private final Map<LlmConversationKey, Deque<LlmConversationTurn>> conversations = new ConcurrentHashMap<>();
 
     @Override

@@ -9,46 +9,61 @@ import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationTurn;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmEntityContext;
 import ru.reik.smarthome.orchestrator.dto.smarthome.SmartHomeEntity;
 import ru.reik.smarthome.orchestrator.service.CatalogService;
+import ru.reik.smarthome.orchestrator.service.homeassistant.LiveStates;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @Service
 public class LlmContextService {
     private final CatalogService catalogService;
     private final HomeAssistantClient homeAssistantClient;
     private final LlmCandidateSelector candidateSelector;
+    private final LiveStates liveStates;
 
     public LlmContextService(CatalogService catalogService, HomeAssistantClient homeAssistantClient,
-                             LlmCandidateSelector candidateSelector) {
+                             LlmCandidateSelector candidateSelector, LiveStates liveStates) {
         this.catalogService = catalogService;
         this.homeAssistantClient = homeAssistantClient;
         this.candidateSelector = candidateSelector;
+        this.liveStates = liveStates;
     }
 
-    public LlmCandidateSelector.Selection resolve(AssistantRequest request, List<LlmConversationTurn> history) {
+    public LlmCandidateSelector.Selection resolve(AssistantRequest request, List<LlmConversationTurn> history,
+                                                 Map<String, String> aliases) {
         CatalogService.Snapshot snapshot = catalogService.getSnapshot();
 
-        Map<String, HomeAssistantState> currentStates =
-                homeAssistantClient.getStates()
-                        .stream()
-                        .collect(Collectors.toMap(
-                                HomeAssistantState::entityId,
-                                Function.identity()
-                        ));
+        var entities = entities(snapshot, liveStates.current().orElseGet(this::readStates), aliases);
+        return candidateSelector.select(request, history, entities, snapshot.rooms(), aliases);
+    }
 
-        List<LlmEntityContext> entities = snapshot.entities().stream()
-                .map(entity -> mapEntity(entity, currentStates.get(entity.entityId())))
+    public record FreshSnapshot(List<LlmEntityContext> entities, Map<String, HomeAssistantState> states) {}
+
+    public FreshSnapshot freshSnapshot(Map<String, String> aliases) {
+        var current = readStates();
+        return new FreshSnapshot(entities(catalogService.getSnapshot(), current, aliases), current);
+    }
+
+    private Map<String, HomeAssistantState> readStates() {
+        return homeAssistantClient.getStates().stream()
+                .collect(Collectors.toMap(HomeAssistantState::entityId, Function.identity()));
+    }
+
+    private List<LlmEntityContext> entities(CatalogService.Snapshot snapshot, Map<String, HomeAssistantState> currentStates,
+                                            Map<String, String> aliases) {
+        return snapshot.entities().stream()
+                .map(entity -> mapEntity(entity, currentStates.get(entity.entityId()), aliases))
                 .toList();
-        return candidateSelector.select(request, history, entities, snapshot.rooms());
     }
 
     private LlmEntityContext mapEntity(
             SmartHomeEntity entity,
-            HomeAssistantState currentState
+            HomeAssistantState currentState,
+            Map<String, String> aliases
     ) {
         boolean available = currentState != null && currentState.actionUnavailableReason() == null;
         return new LlmEntityContext(
@@ -57,7 +72,9 @@ public class LlmContextService {
                 entity.name(),
                 currentState == null ? "missing" : currentState.state() == null ? "unknown" : currentState.state(),
                 entity.room(),
-                entity.aliases(),
+                aliases.isEmpty() ? entity.aliases() : Stream.concat(entity.aliases().stream(),
+                        aliases.entrySet().stream().filter(entry -> entry.getValue().equals(entity.entityId()))
+                                .map(Map.Entry::getKey)).distinct().toList(),
                 available ? extractCurrentValues(entity.domain(), currentState.attributes()) : Map.of(),
                 available && !"sensor".equals(entity.domain()) ? entity.actions() : List.of()
         );

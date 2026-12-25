@@ -1,0 +1,6 @@
+spring:
+  flyway:
+    default-schema: rin_memory
+  datasource:
+    hikari:
+      connection-timeout: 2000

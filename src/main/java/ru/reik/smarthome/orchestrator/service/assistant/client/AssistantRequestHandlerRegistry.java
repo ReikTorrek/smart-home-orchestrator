@@ -28,7 +28,8 @@ public class AssistantRequestHandlerRegistry {
     public AssistantRequestHandler get(
             AssistantClientType clientType
     ) {
-        AssistantRequestHandler handler = handlers.get(clientType);
+        AssistantRequestHandler handler = handlers.get(clientType == AssistantClientType.ALICE
+                ? AssistantClientType.AUDIO : clientType);
 
         if (handler == null) {
             throw new IllegalArgumentException(

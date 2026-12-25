@@ -1,8 +1,10 @@
 package ru.reik.smarthome.orchestrator.service.assistant;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -13,11 +15,13 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.ResourceAccessException;
 import ru.reik.smarthome.orchestrator.client.HomeAssistantClient;
 import ru.reik.smarthome.orchestrator.client.TelegramClient;
 import ru.reik.smarthome.orchestrator.client.llm.LlmClient;
 import ru.reik.smarthome.orchestrator.config.assistant.AssistantApiProperties;
 import ru.reik.smarthome.orchestrator.config.assistant.AssistantContextProperties;
+import ru.reik.smarthome.orchestrator.config.assistant.MemoryBindings;
 import ru.reik.smarthome.orchestrator.config.homeassistant.HomeAssistantDiscoveryProperties;
 import ru.reik.smarthome.orchestrator.controller.AssistantController;
 import ru.reik.smarthome.orchestrator.controller.AliceWebhookController;
@@ -26,21 +30,25 @@ import ru.reik.smarthome.orchestrator.dto.assistant.AssistantRequest;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantRoomMetadata;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantState;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmMessage;
+import ru.reik.smarthome.orchestrator.dto.llm.LlmConversationKey;
 import ru.reik.smarthome.orchestrator.security.AssistantApiTokenFilter;
 import ru.reik.smarthome.orchestrator.service.CatalogService;
 import ru.reik.smarthome.orchestrator.service.assistant.client.*;
 import ru.reik.smarthome.orchestrator.service.homeassistant.*;
 import ru.reik.smarthome.orchestrator.service.llm.*;
 import ru.reik.smarthome.orchestrator.service.llm.context.InMemoryLlmConversationStore;
+import ru.reik.smarthome.orchestrator.service.llm.context.UserFactStore;
 import ru.reik.smarthome.orchestrator.service.telegram.CommandService;
 import ru.reik.smarthome.orchestrator.service.telegram.TelegramAccessService;
 import ru.reik.smarthome.orchestrator.service.telegram.TelegramPollingService;
 import ru.reik.smarthome.orchestrator.service.telegram.TelegramTextService;
 import ru.reik.smarthome.orchestrator.service.telegram.TelegramVoiceService;
 import ru.reik.smarthome.orchestrator.service.voice.VoiceService;
+import ru.reik.smarthome.orchestrator.service.homeassistant.LiveStates;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -60,6 +68,10 @@ class AssistantRoomContextTest {
     private final JsonMapper json = JsonMapper.builder().build();
     private final HomeAssistantClient ha = mock(HomeAssistantClient.class);
     private final LlmClient llm = mock(LlmClient.class);
+    private final UserFactStore memory = mock(UserFactStore.class);
+    private final InMemoryLlmConversationStore history = new InMemoryLlmConversationStore();
+    private final SimpleMeterRegistry metrics = new SimpleMeterRegistry();
+    private final LiveStates liveStates = new LiveStates();
     private final AssistantContextProperties settings = new Binder(new MapConfigurationPropertySource(Map.of(
             "assistant.context.time-zone", "Europe/Moscow",
             "assistant.context.client-rooms[bed-terminal]", "bedroom",
@@ -73,8 +85,20 @@ class AssistantRoomContextTest {
     private AssistantOrchestratorService orchestrator;
     private MockMvc voice;
 
+    @ParameterizedTest
+    @ValueSource(strings = {"/rule confirm 1", "Включай ленту каждый день в 08:15",
+            "Когда включат свет на кухне, включи ленту в спальне",
+            "Включи ленту, когда дверь откроется", "Включи свет через пять минут",
+            "Включай свет в 7 утра", "Выключи свет завтра вечером"})
+    void automationRequestsNeverBecomeImmediateVoiceActions(String command) {
+        assertThat(handle(command, "bed-terminal")).contains("Telegram");
+        verifyNoInteractions(llm);
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
     @BeforeEach
     void setUp() throws Exception {
+        when(memory.get(anyString())).thenReturn(UserFactStore.Facts.EMPTY);
         var yaml = new YamlPropertySourceLoader().load("test", new ClassPathResource("application.yaml"));
         var discovery = new Binder(ConfigurationPropertySources.from(yaml))
                 .bind("home-assistant-discovery", HomeAssistantDiscoveryProperties.class).get();
@@ -88,19 +112,39 @@ class AssistantRoomContextTest {
         catalog = new CatalogService(ha, new HomeAssistantEntityMapper(discovery,
                 new HomeAssistantCapabilityResolver(), new HomeAssistantAttributeValueResolver()), discovery, settings);
         catalog.refresh();
-        var history = new InMemoryLlmConversationStore();
         var validator = new HomeAssistantActionValidator();
         var planner = new LlmPlanningService(llm, new LlmPromptFactory(json), new LlmPlanMapper(validator), json,
-                new LlmContextService(catalog, ha, new LlmCandidateSelector(settings)),
-                new LlmEnvironmentContextService(settings), history);
+                new LlmContextService(catalog, ha, new LlmCandidateSelector(settings), liveStates),
+                new LlmEnvironmentContextService(settings), history, metrics, Optional.of(memory), Optional.empty());
         orchestrator = new AssistantOrchestratorService(
-                new AssistantActionExecutor(new HomeAssistantActionService(ha, catalog, validator)),
+                new AssistantActionExecutor(new HomeAssistantActionService(ha, catalog, validator, metrics)),
                 new AssistantRequestHandlerRegistry(List.of(new VoiceAssistantRequestHandler(new VoiceService(planner)),
-                        new TelegramAssistantRequestHandler(new CommandService(catalog, json, planner)))),
-                new LlmExecutionResultMapper(), history);
+                        new TelegramAssistantRequestHandler(new CommandService(catalog, json, planner, Optional.of(memory))))),
+                new LlmExecutionResultMapper(), history, metrics);
+        var bindings = new MemoryBindings("1", "owner-token", "bound");
         voice = MockMvcBuilders.standaloneSetup(new AssistantController(orchestrator),
-                        new AliceWebhookController(orchestrator, "test-secret", "test-skill"))
-                .addFilters(new AssistantApiTokenFilter(new AssistantApiProperties("test-token"))).build();
+                        new AliceWebhookController(orchestrator, "test-secret", "test-skill", bindings))
+                .addFilters(new AssistantApiTokenFilter(new AssistantApiProperties("test-token"), bindings)).build();
+    }
+
+    @Test
+    void planningUsesLiveChangesAndFallsBackToRestAfterDisconnect() {
+        liveStates.initialize(new HomeAssistantState[]{bedroom, kitchen});
+        var now = java.time.OffsetDateTime.now();
+        liveStates.update(KITCHEN, new HomeAssistantState(KITCHEN, "off", kitchen.attributes(), now, now));
+        liveStates.update(KITCHEN, new HomeAssistantState(KITCHEN, "on", kitchen.attributes(), now, now.minusSeconds(1)));
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            var candidate = candidates(call.getArgument(0)).get(0);
+            return "{\"type\":\"READ\",\"answer\":\"" + candidate.path("state").asString() + "\",\"actions\":[]}";
+        });
+        clearInvocations(ha);
+        assertThat(handle("Включи ленту на кухне", "bed-terminal")).isEqualTo("off");
+        verify(ha, never()).getStates();
+        liveStates.update(KITCHEN, null);
+        assertThat(liveStates.current().orElseThrow()).doesNotContainKey(KITCHEN);
+        liveStates.reset();
+        assertThat(handle("Включи ленту на кухне", "bed-terminal")).isEqualTo("on");
+        verify(ha).getStates();
     }
 
     @ParameterizedTest
@@ -117,7 +161,7 @@ class AssistantRoomContextTest {
         voice.perform(post(VOICE_URL).header("Authorization", "Bearer test-token")
                         .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(
                                 Map.of("text", command, "conversationId", "dialog", "clientId", "bed-terminal"))))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.text").value("Home Assistant принял команду."));
+                .andExpect(status().isOk()).andExpect(jsonPath("$.text").value("Home Assistant принял команду. Состояние подтверждено."));
         verify(ha).callService("light", "turn_on", Map.of("entity_id", target));
         verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
     }
@@ -158,6 +202,99 @@ class AssistantRoomContextTest {
     }
 
     @Test
+    void telegramLetsThePlannerChooseLightingForAnActivity() {
+        HomeAssistantState spots = state(KITCHEN_CEILING, "off", "Споты", 0);
+        when(ha.getStates()).thenReturn(List.of(kitchen, spots, state("switch.socket", "off", "Розетка", 0)));
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(spots));
+        catalog.refresh();
+        String command = "Включи свет для работы";
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            List<LlmMessage> messages = call.getArgument(0);
+            assertThat(json.readTree(messages.getLast().content()).path("command").asString()).isEqualTo(command);
+            assertThat(ids(candidates(messages))).containsExactly(KITCHEN, KITCHEN_CEILING);
+            return plan(step(KITCHEN_CEILING, "set_brightness", "{\"brightness_pct\":80}"));
+        });
+
+        TelegramClient telegram = pollTelegram(Map.of("text", command));
+
+        verify(telegram).sendMessage(eq(1L), contains("Home Assistant принял команду"));
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN_CEILING, "brightness_pct", 80));
+        verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Да какое - нибудь подходящее", "Какой-нибудь", "Споты, стена гардеро", "Споты и стена у гардероба"})
+    void lightingAnswerKeepsTheOriginalRequestAndRoom(String answer) {
+        HomeAssistantState wall = state(KITCHEN, "off", "Стена гардероб (L1)", 0);
+        HomeAssistantState spots = state(KITCHEN_CEILING, "off", "Споты", 0);
+        when(ha.getStates()).thenReturn(List.of(bedroom, wall, spots));
+        when(ha.getState(KITCHEN)).thenReturn(Optional.of(wall));
+        when(ha.getState(KITCHEN_CEILING)).thenReturn(Optional.of(spots));
+        catalog.refresh();
+        String command = "Включи свет на кухне для работы";
+        String question = "Какой свет выбрать?";
+        when(llm.chat(anyList(), eq(0)))
+                .thenReturn("{\"type\":\"CLARIFICATION\",\"answer\":\"" + question + "\",\"actions\":[]}")
+                .thenAnswer(call -> {
+                    List<LlmMessage> messages = call.getArgument(0);
+                    assertThat(messages).contains(LlmMessage.user(command));
+                    assertThat(messages.get(2).content()).contains(question);
+                    assertThat(ids(candidates(messages))).containsExactly(KITCHEN, KITCHEN_CEILING);
+                    String actions = step(KITCHEN_CEILING, "turn_on", "{}");
+                    if (answer.startsWith("Споты")) {
+                        actions += "," + step(KITCHEN, "turn_on", "{}");
+                    }
+                    return plan(actions);
+                });
+
+        assertThat(handle(command, "bed-terminal")).isEqualTo(question);
+        assertThat(handle(answer, "bed-terminal")).contains("Home Assistant принял");
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN_CEILING));
+        verify(ha, times(answer.startsWith("Споты") ? 1 : 0)).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
+    }
+
+    @Test
+    void aVagueRequestDoesNotReadOutTheLightingCatalog() {
+        when(ha.getStates()).thenReturn(List.of(kitchen, state(KITCHEN_CEILING, "off", "Споты", 0),
+                state("light.four", "off", "Люстра", 0), state("light.five", "off", "Бра", 0)));
+        catalog.refresh();
+
+        assertThat(handle("Включи свет", "unknown-terminal"))
+                .endsWith("?").doesNotContain("Лента", "Споты", "Люстра", "Бра");
+        verifyNoInteractions(llm);
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void aNewPoliteCommandDoesNotAnswerThePreviousLightingQuestion() {
+        HomeAssistantState socket = state("switch.socket", "off", "Розетка", 0);
+        when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, socket));
+        when(ha.getState(socket.entityId())).thenReturn(Optional.of(socket));
+        catalog.refresh();
+        assertThat(handle("Включи свет", "unknown-terminal")).endsWith("?");
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            List<LlmMessage> messages = call.getArgument(0);
+            assertThat(messages).hasSize(2);
+            assertThat(ids(candidates(messages))).containsExactly(socket.entityId());
+            return plan(step(socket.entityId(), "turn_on", "{}"));
+        });
+
+        assertThat(handle("Рин, пожалуйста, включи розетку", "unknown-terminal")).contains("Home Assistant принял");
+        verify(ha).callService("switch", "turn_on", Map.of("entity_id", socket.entityId()));
+    }
+
+    @Test
+    void delegatedChoiceDoesNotAuthorizeAnotherRoom() {
+        when(llm.chat(anyList(), eq(0)))
+                .thenReturn("{\"type\":\"CLARIFICATION\",\"answer\":\"Какой свет выбрать?\",\"actions\":[]}")
+                .thenReturn(plan(step(KITCHEN, "turn_on", "{}") + "," + step(BED, "turn_on", "{}")));
+
+        assertThat(handle("Включи свет на кухне для чтения", "bed-terminal")).endsWith("?");
+        assertThat(handle("Выбери сама", "bed-terminal")).contains("некорректный план");
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
     void equalTargetsAskOneQuestionThenUseTheNamedRoom() {
         HomeAssistantState ceiling = state(KITCHEN_CEILING, "on", "Потолочный", 179);
         when(ha.getStates()).thenReturn(List.of(bedroom, kitchen, ceiling));
@@ -173,6 +310,14 @@ class AssistantRoomContextTest {
         });
         handle("На кухне", "unknown-terminal");
         verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
+    }
+
+    @Test
+    void delegatedLightingChoiceStillNeedsARecognizedRoom() {
+        assertThat(handle("Включи свет в гараже", "bed-terminal")).endsWith("?");
+        assertThat(handle("Выбери сама", "bed-terminal")).endsWith("?");
+        verifyNoInteractions(llm);
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
     }
 
     @Test
@@ -203,8 +348,60 @@ class AssistantRoomContextTest {
             assertThat(candidates(call.getArgument(0)).get(0).path("room").isString()).isFalse();
             return plan(step(BED, "turn_on", "{}"));
         });
-        assertThat(handle("Включи ленту за монитором", "unknown-terminal")).isEqualTo("Home Assistant принял команду.");
+        assertThat(handle("Включи ленту за монитором", "unknown-terminal")).contains("Состояние подтверждено");
         verify(ha).callService("light", "turn_on", Map.of("entity_id", BED));
+    }
+
+    @Test
+    void typedClarificationNeedsNoQuestionMarkToKeepTheContext() {
+        when(llm.chat(anyList(), eq(0)))
+                .thenReturn("{\"type\":\"CLARIFICATION\",\"answer\":\"Уточни комнату.\",\"actions\":[]}")
+                .thenAnswer(call -> {
+                    List<LlmMessage> messages = call.getArgument(0);
+                    assertThat(messages).contains(LlmMessage.user("Включи свет для работы"));
+                    assertThat(json.readTree(messages.get(2).content()).path("plan").path("type").asString())
+                            .isEqualTo("CLARIFICATION");
+                    return plan(step(KITCHEN, "turn_on", "{}"));
+                });
+        assertThat(handle("Включи свет для работы", "unknown-terminal")).isEqualTo("Уточни комнату.");
+        handle("На кухне", "unknown-terminal");
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"READ", "CLARIFICATION", "DRAFT", "BAD_TYPE"})
+    void onlyAnActionPlanCanSendCommands(String type) {
+        when(llm.chat(anyList(), eq(0))).thenReturn("""
+                {"type":"%s","answer":"Включаю","actions":[%s]}
+                """.formatted(type, step(KITCHEN, "turn_on", "{}")));
+        assertThat(handle("Включи ленту на кухне", "bed-terminal")).contains("некорректный план");
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void readsAndDraftsNeverExecuteAndEmptyActionPlansAreRejected() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                "{\"type\":\"READ\",\"answer\":\"Свет включён.\",\"actions\":[]}",
+                "{\"type\":\"DRAFT\",\"answer\":\"Выключать свет вечером.\",\"actions\":[]}",
+                "{\"type\":\"ACTION\",\"answer\":\"Всё выключено.\",\"actions\":[]}");
+        assertThat(handle("Свет включён?", "bed-terminal")).isEqualTo("Свет включён.");
+        assertThat(handle("Предложи правило", "bed-terminal")).contains("Черновик", "Выключать свет вечером");
+        assertThat(handle("Выключи свет", "bed-terminal")).contains("некорректный план");
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void duplicateStepsAndMalformedPlanEnvelopesAreRejectedBeforeExecution() {
+        String action = step(BED, "toggle", "{}");
+        String valid = plan(action);
+        for (String invalid : List.of(plan(action + "," + action), valid + " {}",
+                valid.replace("\"type\":\"ACTION\",", ""), valid.replace("\"ACTION\"", "1"),
+                valid.replace("\"type\"", "\"type\":\"READ\",\"type\""),
+                valid.replace("\"type\"", "\"extra\":true,\"type\""))) {
+            when(llm.chat(anyList(), eq(0))).thenReturn(invalid);
+            assertThat(handle("Переключи ленту", "bed-terminal")).as(invalid).contains("некорректный план");
+        }
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
     }
 
     @Test
@@ -226,6 +423,249 @@ class AssistantRoomContextTest {
         };
         assertThat(handle("Включи ленту в спальне", "bed-terminal")).contains(expected);
         verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void largeMemoryListingsFitInTelegramMessagesWithoutLosingEntries() {
+        var preferences = new java.util.LinkedHashMap<String, String>();
+        for (int i = 1; i <= 20; i++) {
+            preferences.put("пункт " + i, "а".repeat(250));
+        }
+        when(memory.get("1")).thenReturn(new UserFactStore.Facts(Map.of(), preferences));
+        var telegram = pollTelegram(Map.of("text", "/memory", "chat", Map.of("type", "private", "id", 1)));
+        var chunks = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(telegram, times(2)).sendMessage(eq(1L), chunks.capture());
+        assertThat(chunks.getAllValues()).allSatisfy(text -> assertThat(text.length()).isBetween(1, 4096));
+        String output = String.join("\n", chunks.getAllValues());
+        preferences.forEach((key, value) -> assertThat(output).contains(key + " = " + value));
+    }
+
+    @Test
+    void privateOwnerMayManageMemoryWithoutCallingTheModelOrChangingAnyDevices() {
+        var telegram = pollTelegram(Map.of("text", "/memory alias Рабочий свет = " + KITCHEN,
+                "chat", Map.of("type", "private", "id", 1)));
+        verify(telegram).sendMessage(1L, "Запомнила.");
+        verify(memory).put("1", UserFactStore.Kind.ALIAS, "рабочий свет", KITCHEN);
+        assertThat(privateCommand("/memory preference работа = 60%")).isEqualTo("Запомнила.");
+        verify(memory).put("1", UserFactStore.Kind.PREFERENCE, "работа", "60%");
+        assertThat(privateCommand("/memory alias Стол = light.unknown")).contains("отсутствует");
+        when(memory.get("1")).thenReturn(new UserFactStore.Facts(Map.of("рабочий свет", KITCHEN), Map.of("работа", "60%")));
+        assertThat(privateCommand("/memory")).contains("рабочий свет = " + KITCHEN, "работа = 60%");
+        when(memory.delete("1", UserFactStore.Kind.ALIAS, "рабочий свет")).thenReturn(true);
+        assertThat(privateCommand("/memory forget alias рабочий свет")).contains("Удалила");
+        assertThat(history.get(new LlmConversationKey(AssistantClientType.TELEGRAM, "1", "1"))).isEmpty();
+        verifyNoInteractions(llm);
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    private String privateCommand(String text) {
+        return orchestrator.handle(new AssistantRequest(AssistantClientType.TELEGRAM, "1", text, null,
+                null, Instant.MAX, "1")).answer();
+    }
+
+    @Test
+    void aliasesAndPreferencesAreAppliedPerOwnerWithoutModifyingTheSharedCatalog() {
+        when(memory.get("1")).thenReturn(new UserFactStore.Facts(Map.of("рабочий свет", KITCHEN), Map.of("работа", "60%")));
+        when(llm.chat(anyList(), eq(0))).thenAnswer(call -> {
+            List<LlmMessage> messages = call.getArgument(0);
+            JsonNode prompt = json.readTree(messages.getLast().content());
+            assertThat(ids(candidates(messages))).containsExactly(KITCHEN);
+            assertThat(prompt.path("preferences").path("работа").asString()).isEqualTo("60%");
+            return plan(step(KITCHEN, "turn_on", "{}"));
+        });
+        var request = new AssistantRequest(AssistantClientType.AUDIO, "dialog", "Включи рабочий свет",
+                "bed-terminal", null, Instant.MAX, "1");
+        assertThat(orchestrator.handle(request).answer()).contains("Состояние подтверждено");
+        verify(ha).callService("light", "turn_on", Map.of("entity_id", KITCHEN));
+        assertThat(catalog.getEntities().getLast().aliases()).doesNotContain("рабочий свет");
+    }
+
+    @Test
+    void aRemovedPersonalAliasTargetCannotBeReplacedByALightInAnotherRoom() {
+        when(memory.get("1")).thenReturn(new UserFactStore.Facts(Map.of("рабочий свет", "light.removed"), Map.of()));
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "turn_on", "{}")));
+        assertThat(privateCommand("Включи рабочий свет")).contains("отсутствует");
+        verifyNoInteractions(llm);
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/memory alias рабочий свет = light.two", "/memory\npreference работа = 60%",
+            "/rule", "/rule\nconfirm 5", "/rule disable 5", "/rule history 5"})
+    void aGroupCannotReadOrChangePersonalMemoryOrRules(String command) {
+        var telegram = pollTelegram(Map.of("text", command));
+        verify(telegram).sendMessage(eq(1L), contains("личном чате"));
+        verifyNoInteractions(llm);
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void aSharedTokenCannotReplayAnOwnerAnswerEvenWithTheSameTerminalAndRequestId() throws Exception {
+        when(llm.chat(anyList(), eq(0))).thenReturn(
+                "{\"type\":\"READ\",\"answer\":\"Личная настройка\",\"actions\":[]}",
+                "{\"type\":\"READ\",\"answer\":\"Общий ответ\",\"actions\":[]}");
+        for (String token : List.of("owner-token", "test-token")) {
+            voice.perform(post(VOICE_URL).header("Authorization", "Bearer " + token)
+                            .header("Idempotency-Key", "same")
+                            .contentType(MediaType.APPLICATION_JSON).content("""
+                            {"text":"Что выбрано?", "conversationId":"dialog", "clientId":"bed-terminal"}
+                            """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.text").value(token.equals("owner-token") ? "Личная настройка" : "Общий ответ"));
+        }
+        assertThat(history.get(new LlmConversationKey(AssistantClientType.AUDIO, "dialog", "1"))).hasSize(1);
+        assertThat(history.get(new LlmConversationKey(AssistantClientType.AUDIO, "dialog"))).hasSize(1);
+    }
+
+    @Test
+    void expiredRequestsCannotWriteToHomeAssistant() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(KITCHEN, "turn_on", "{}")));
+        var late = new AssistantRequest(AssistantClientType.AUDIO, "alice:session", "Включи ленту на кухне",
+                "alice", "alice:2", Instant.EPOCH);
+        assertThat(orchestrator.handle(late).answer()).contains("Время");
+        verify(ha, never()).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void theSameKeyWithDifferentTextCannotTriggerAnotherAction() throws Exception {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "toggle", "{}")));
+        for (String text : List.of("Переключи ленту", "Погаси ленту")) {
+            voice.perform(post(VOICE_URL).header("Authorization", "Bearer test-token")
+                            .header("Idempotency-Key", "same").contentType(MediaType.APPLICATION_JSON)
+                            .content(json.writeValueAsString(Map.of("text", text, "clientId", "bed-terminal",
+                                    "conversationId", "dialog"))))
+                    .andExpect(status().isOk());
+        }
+        verify(ha).callService(anyString(), anyString(), anyMap());
+        verify(llm).chat(anyList(), eq(0));
+    }
+
+    @Test
+    void voiceRetryReturnsTheFirstResultButAnIndependentCommandStillRuns() throws Exception {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "toggle", "{}")));
+        String body = json.writeValueAsString(Map.of("text", "Переключи ленту", "clientId", "bed-terminal",
+                "conversationId", "dialog"));
+        for (String key : List.of("one", "one", "two")) {
+            voice.perform(post(VOICE_URL).header("Authorization", "Bearer test-token")
+                            .header("Idempotency-Key", key).contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.text").isNotEmpty());
+        }
+        verify(ha, times(2)).callService("light", "toggle", Map.of("entity_id", BED));
+        verify(llm, times(2)).chat(anyList(), eq(0));
+        assertThat(history.get(new LlmConversationKey(AssistantClientType.AUDIO, "dialog"))).hasSize(2);
+    }
+
+    @Test
+    void aliceRetryDoesNotRepeatAnUncertainWrite() throws Exception {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(KITCHEN, "toggle", "{}")));
+        doThrow(new ResourceAccessException("timeout")).when(ha).callService(anyString(), anyString(), anyMap());
+        for (int i = 0; i < 2; i++) {
+            voice.perform(post("/api/v1/alice-webhook/test-secret").contentType(MediaType.APPLICATION_JSON).content("""
+                    {"version":"1.0", "session":{"session_id":"fixture", "skill_id":"test-skill", "message_id":1},
+                     "request":{"type":"SimpleUtterance", "command":"Переключи ленту на кухне"}}
+                    """)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.response.text").value(org.hamcrest.Matchers.containsString("неизвестен")));
+        }
+        verify(ha).callService(anyString(), anyString(), anyMap());
+        verify(llm).chat(anyList(), eq(0));
+    }
+
+    @Test
+    void measuresOnlyReachedStagesIncludingFailedValidation() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "turn_off", "{}")), "{}");
+        handle("Выключи ленту", "bed-terminal");
+        handle("Включи ленту", "bed-terminal");
+        for (String stage : List.of("total", "context", "model", "validation", "execution", "verification")) {
+            long calls = stage.equals("execution") || stage.equals("verification") ? 1 : 2;
+            var timer = metrics.get("assistant.stage").tag("stage", stage).timer();
+            assertThat(timer.count()).as(stage).isEqualTo(calls);
+            assertThat(timer.getId().getTags()).hasSize(1);
+        }
+    }
+
+    @Test
+    void checksBrightnessAfterSendingAndRecordsTheObservedOutcome() {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "set_brightness", "{\"brightness_pct\":60}")));
+        when(ha.getState(BED)).thenReturn(Optional.of(bedroom))
+                .thenReturn(Optional.of(state(BED, "on", "Лента", 153)));
+
+        assertThat(handle("Установи яркость ленты 60", "bed-terminal")).contains("Состояние подтверждено");
+        var calls = inOrder(ha);
+        calls.verify(ha).getState(BED);
+        calls.verify(ha).callService("light", "turn_on", Map.of("entity_id", BED, "brightness_pct", 60));
+        calls.verify(ha).getState(BED);
+        var result = history.get(new LlmConversationKey(AssistantClientType.AUDIO, "dialog")).getLast().executionResult();
+        assertThat(json.valueToTree(result).path("actions").get(0).path("status").asString()).isEqualTo("VERIFIED");
+        var saved = json.valueToTree(result).path("actions").get(0);
+        assertThat(saved.path("before").path("brightnessPct").asInt()).isEqualTo(40);
+        assertThat(saved.path("after").path("brightnessPct").asInt()).isEqualTo(60);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"wrongBrightness", "readTimeout", "missing", "unknown"})
+    void anUnconfirmedStateDoesNotUndoOrRepeatAnAcceptedCommand(String outcome) {
+        when(llm.chat(anyList(), eq(0))).thenReturn(plan(step(BED, "set_brightness", "{\"brightness_pct\":60}")));
+        when(ha.getState(BED)).thenReturn(Optional.of(bedroom)).thenAnswer(call -> switch (outcome) {
+            case "readTimeout" -> throw new ResourceAccessException("timeout");
+            case "missing" -> Optional.empty();
+            case "unknown" -> Optional.of(state(BED, "unknown", "Лента", 153));
+            default -> Optional.of(bedroom);
+        });
+        assertThat(handle("Установи яркость ленты 60", "bed-terminal"))
+                .contains("Home Assistant принял команду", "Состояние не подтверждено").doesNotContain("Готово");
+        var result = history.get(new LlmConversationKey(AssistantClientType.AUDIO, "dialog")).getLast().executionResult();
+        var saved = json.valueToTree(result).path("actions").get(0);
+        assertThat(saved.path("before").path("brightnessPct").asInt()).isEqualTo(40);
+        if (outcome.equals("wrongBrightness")) {
+            assertThat(saved.path("after").path("brightnessPct").asInt()).isEqualTo(40);
+        } else {
+            assertThat(saved.hasNonNull("after")).isFalse();
+        }
+        verify(ha, times(1)).callService(anyString(), anyString(), anyMap());
+    }
+
+    @Test
+    void aTimeoutDuringDispatchIsUnknownAndNeverRetried() {
+        doThrow(new ResourceAccessException("timeout")).when(ha).callService(anyString(), anyString(), anyMap());
+        var request = new AssistantRequest(AssistantClientType.TELEGRAM, "chat", "/ha_do light.one toggle", null);
+        assertThat(orchestrator.handle(request).answer()).contains("Результат команды неизвестен");
+        var result = history.get(new LlmConversationKey(AssistantClientType.TELEGRAM, "chat")).getLast().executionResult();
+        assertThat(json.valueToTree(result).path("actions").get(0).path("status").asString()).isEqualTo("UNKNOWN");
+        var saved = json.valueToTree(result).path("actions").get(0);
+        assertThat(saved.path("before").path("state").asString()).isEqualTo("on");
+        assertThat(saved.hasNonNull("after")).isFalse();
+        verify(ha).callService(anyString(), anyString(), anyMap());
+        verify(ha).getState(BED);
+    }
+
+    @Test
+    void sceneActivationOnlyConfirmsAcceptance() {
+        var scene = state("scene.test", "unknown", "Вечер", 0);
+        when(ha.getStates()).thenReturn(List.of(scene));
+        when(ha.getState("scene.test")).thenReturn(Optional.of(scene));
+        catalog.refresh();
+        var request = new AssistantRequest(AssistantClientType.TELEGRAM, "chat", "/ha_do scene.test activate", null);
+        assertThat(orchestrator.handle(request).answer()).contains("принял команду").doesNotContain("Состояние");
+        verify(ha).getState("scene.test");
+        verify(ha).callService("scene", "turn_on", Map.of("entity_id", "scene.test"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "toggle | off | Состояние подтверждено",
+            "toggle | on | Состояние не подтверждено",
+            "set_brightness {\"brightness_pct\":0} | off | Состояние подтверждено",
+            "set_color {\"rgb_color\":[128,50,12],\"brightness_pct\":40} | on | Состояние подтверждено",
+            "set_color {\"rgb_color\":[128,50,12],\"brightness_pct\":70} | on | Состояние не подтверждено",
+            "set_color {\"rgb_color\":[0,50,12]} | on | Состояние не подтверждено"
+    })
+    void directCommandsCheckTheRequestedState(String command, String after, String expected) {
+        when(ha.getState(BED)).thenReturn(Optional.of(bedroom))
+                .thenReturn(Optional.of(state(BED, after, "Лента", 102)));
+        var request = new AssistantRequest(AssistantClientType.TELEGRAM, "chat", "/ha_do light.one " + command, null);
+        assertThat(orchestrator.handle(request).answer()).contains(expected);
+        verify(ha).callService(anyString(), anyString(), anyMap());
+        verifyNoInteractions(llm);
     }
 
     @Test
@@ -283,11 +723,14 @@ class AssistantRoomContextTest {
         var stt = mock(TelegramVoiceService.class);
         when(access.isOwner("1", "1")).thenReturn(true);
         var message = new java.util.HashMap<>(input);
-        message.put("chat", Map.of("id", 1));
+        when(access.isOwnedUser("1")).thenReturn(true);
+        message.putIfAbsent("chat", Map.of("id", 1, "type", "group"));
         message.put("from", Map.of("id", 1));
         when(telegram.getUpdates(0)).thenReturn(List.of(Map.of("update_id", 1, "message", message)));
         when(stt.handleMessage(anyMap())).thenReturn("");
-        new TelegramPollingService(telegram, orchestrator, access, stt, new TelegramTextService()).poll();
+        var polling = new TelegramPollingService(telegram, orchestrator, access, stt, new TelegramTextService());
+        polling.poll();
+        polling.drain();
         return telegram;
     }
 
@@ -311,7 +754,7 @@ class AssistantRoomContextTest {
     }
 
     private String plan(String actions) {
-        return "{\"answer\":\"Готово\",\"actions\":[" + actions + "]}";
+        return "{\"type\":\"ACTION\",\"answer\":\"Готово\",\"actions\":[" + actions + "]}";
     }
 
     private String step(String entity, String action, String parameters) {

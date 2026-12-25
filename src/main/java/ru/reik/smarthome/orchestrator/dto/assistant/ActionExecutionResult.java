@@ -1,17 +1,23 @@
 package ru.reik.smarthome.orchestrator.dto.assistant;
 
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantActionPayload;
+import ru.reik.smarthome.orchestrator.dto.homeassistant.DeviceSnapshot;
 
 public record ActionExecutionResult(
         HomeAssistantActionPayload payload,
-        boolean success,
-        String error
+        Status status,
+        String error,
+        DeviceSnapshot before,
+        DeviceSnapshot after
 ) {
-    public static ActionExecutionResult success(HomeAssistantActionPayload payload) {
-        return new ActionExecutionResult(payload, true, null);
+    public enum Status {
+        VERIFIED, ACCEPTED, UNCONFIRMED, REJECTED, UNKNOWN
     }
 
-    public static ActionExecutionResult failure(HomeAssistantActionPayload payload, String error) {
-        return new ActionExecutionResult(payload, false, error);
+    public boolean success() {
+        return switch (status) {
+            case VERIFIED, ACCEPTED, UNCONFIRMED -> true;
+            case REJECTED, UNKNOWN -> false;
+        };
     }
 }

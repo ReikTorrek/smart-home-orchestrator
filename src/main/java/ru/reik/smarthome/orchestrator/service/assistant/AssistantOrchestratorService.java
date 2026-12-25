@@ -1,5 +1,6 @@
 package ru.reik.smarthome.orchestrator.service.assistant;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -12,6 +13,7 @@ import ru.reik.smarthome.orchestrator.service.assistant.client.AssistantRequestH
 import ru.reik.smarthome.orchestrator.service.llm.LlmExecutionResultMapper;
 import ru.reik.smarthome.orchestrator.service.llm.context.LlmConversationStore;
 
+import java.util.List;
 import java.util.stream.Collectors;
 
 @Service
@@ -22,20 +24,29 @@ public class AssistantOrchestratorService {
     private final AssistantRequestHandlerRegistry assistantRequestHandlerRegistry;
     private final LlmExecutionResultMapper executionResultMapper;
     private final LlmConversationStore conversationStore;
+    private final MeterRegistry metrics;
+    private final RecentRequests recentRequests = new RecentRequests();
 
     public AssistantOrchestratorService(
             AssistantActionExecutor assistantActionExecutor,
             AssistantRequestHandlerRegistry assistantRequestHandlerRegistry,
             LlmExecutionResultMapper executionResultMapper,
-            LlmConversationStore conversationStore
+            LlmConversationStore conversationStore,
+            MeterRegistry metrics
     ) {
         this.assistantActionExecutor = assistantActionExecutor;
         this.assistantRequestHandlerRegistry = assistantRequestHandlerRegistry;
         this.executionResultMapper = executionResultMapper;
         this.conversationStore = conversationStore;
+        this.metrics = metrics;
     }
 
     public AssistantResponse handle(AssistantRequest request) {
+        return metrics.timer("assistant.stage", "stage", "total")
+                .record(() -> recentRequests.run(request, () -> process(request)));
+    }
+
+    private AssistantResponse process(AssistantRequest request) {
         AssistantHandlerResult result;
         try {
             AssistantRequestHandler handler = assistantRequestHandlerRegistry.get(request.clientType());
@@ -48,12 +59,14 @@ public class AssistantOrchestratorService {
             return AssistantResponse.text("Не удалось подготовить ответ на команду.");
         }
 
-        ActionExecutionReport report = assistantActionExecutor.executeAll(result.response().actions());
+        ActionExecutionReport report = result.response().type() == PlanType.ACTION
+                ? metrics.timer("assistant.stage", "stage", "execution")
+                        .record(() -> assistantActionExecutor.executeAll(result.response().actions(), request.deadline()))
+                : new ActionExecutionReport(List.of());
         AssistantResponse response = buildResultResponse(request.clientType(), report, result.response());
         if (result.policy() == ConversationPolicy.SAVE) {
             try {
-                AssistantResponse recorded = AssistantResponse.withActions(response.answer(), result.response().actions());
-                saveConversationTurn(request, recorded, report);
+                saveConversationTurn(request, response, report);
             } catch (RuntimeException exception) {
                 log.warn("Failed to save assistant conversation turn", exception);
             }
@@ -66,9 +79,8 @@ public class AssistantOrchestratorService {
             AssistantResponse response,
             ActionExecutionReport report
     ) {
-        LlmConversationKey llmConversationKey = new LlmConversationKey(request.clientType(), request.conversationId());
         conversationStore.append(
-                llmConversationKey,
+                LlmConversationKey.from(request),
                 new LlmConversationTurn(
                         request.text(),
                         response,
@@ -82,21 +94,29 @@ public class AssistantOrchestratorService {
         if (report.results().isEmpty()) {
             return plan;
         }
-        if (report.isSuccessful()) {
-            String answer = report.results().size() == 1
-                    ? "Home Assistant принял команду."
-                    : "Home Assistant принял команд: %d.".formatted(report.successCount());
-            if (clientType == AssistantClientType.TELEGRAM && report.results().size() == 1) {
-                var action = report.results().getFirst().payload();
-                answer += "\n%s → %s".formatted(action.entityId(), action.actionCode());
+        String answer;
+        if (report.results().size() == 1 && report.isSuccessful()) {
+            var result = report.results().getFirst();
+            answer = "Home Assistant принял команду." + switch (result.status()) {
+                case VERIFIED -> " Состояние подтверждено.";
+                case UNCONFIRMED -> " Состояние не подтверждено.";
+                default -> "";
+            };
+            if (clientType == AssistantClientType.TELEGRAM) {
+                answer += "\n%s → %s".formatted(result.payload().entityId(), result.payload().actionCode());
             }
-            return AssistantResponse.withActions(answer, plan.actions());
+        } else {
+            answer = "Home Assistant принял команд: %d.".formatted(report.successCount());
+            if (report.hasSuccesses()) {
+                long verified = report.results().stream()
+                        .filter(result -> result.status() == ActionExecutionResult.Status.VERIFIED).count();
+                answer += " Состояние подтверждено для %d из %d.".formatted(verified, report.successCount());
+            }
         }
-        return AssistantResponse.text("""
-                Home Assistant принял команд: %d.
-                Приём не подтверждён для команд: %d.
-                %s
-                """.formatted(report.successCount(), report.failureCount(), formatFailures(report)).strip());
+        if (report.hasFailures()) {
+            answer += "\nПриём не подтверждён для команд: %d.\n%s".formatted(report.failureCount(), formatFailures(report));
+        }
+        return AssistantResponse.withActions(answer, plan.actions());
     }
 
     private String formatFailures(ActionExecutionReport report) {

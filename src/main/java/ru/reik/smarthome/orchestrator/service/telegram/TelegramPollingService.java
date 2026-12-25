@@ -1,6 +1,7 @@
 package ru.reik.smarthome.orchestrator.service.telegram;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -11,19 +12,26 @@ import ru.reik.smarthome.orchestrator.dto.assistant.AssistantRequest;
 import ru.reik.smarthome.orchestrator.dto.assistant.AssistantResponse;
 import ru.reik.smarthome.orchestrator.service.assistant.AssistantOrchestratorService;
 
+import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 
 @Service
 public class TelegramPollingService {
     private static final Logger log = LoggerFactory.getLogger(TelegramPollingService.class);
+    private static final int MESSAGE_LIMIT = 4096;
 
     private final TelegramClient telegramClient;
-    private final AssistantOrchestratorService  assistantOrchestratorService;
+    private final AssistantOrchestratorService assistantOrchestratorService;
     private final TelegramAccessService telegramAccessService;
     private final TelegramVoiceService telegramVoiceService;
     private final TelegramTextService telegramTextService;
 
+    private final Map<Long, CompletableFuture<Void>> chatQueues = new HashMap<>();
+    private final Semaphore capacity = new Semaphore(100);
     private long offset = 0;
 
     public TelegramPollingService(
@@ -46,12 +54,28 @@ public class TelegramPollingService {
     }
 
     @Scheduled(fixedDelayString = "${telegram.polling-delay-ms:1500}")
-    public void poll() {
-        List<Map<String, Object>> updates = getUpdatesWithRetry();
-
-        for (Map<String, Object> update : updates) {
-            processUpdate(update);
+    public synchronized void poll() {
+        chatQueues.values().removeIf(CompletableFuture::isDone);
+        for (Map<String, Object> update : getUpdatesWithRetry()) {
+            if (!(update.get("update_id") instanceof Number id) || id.longValue() < offset) {
+                continue;
+            }
+            if (update.get("message") instanceof Map<?, ?> message && message.get("chat") instanceof Map<?, ?> chat
+                    && chat.get("id") instanceof Number chatId) {
+                if (!capacity.tryAcquire()) {
+                    break;
+                }
+                var previous = chatQueues.getOrDefault(chatId.longValue(), CompletableFuture.completedFuture(null));
+                var next = previous.thenRunAsync(() -> processUpdate(update), Thread::startVirtualThread);
+                chatQueues.put(chatId.longValue(), next.whenComplete((unused, failure) -> capacity.release()));
+            }
+            offset = id.longValue() + 1;
         }
+    }
+
+    @PreDestroy
+    public synchronized void drain() {
+        chatQueues.values().forEach(CompletableFuture::join);
     }
 
     @SuppressWarnings("unchecked")
@@ -71,7 +95,7 @@ public class TelegramPollingService {
         Number chatId = (Number) chat.get("id");
         Map<String, Object> from = (Map<String, Object>) message.get("from");
         if (from == null) {
-            log.warn("Telegram message has no sender: {}", update);
+            log.warn("Telegram message has no sender");
 
             return;
         }
@@ -94,35 +118,33 @@ public class TelegramPollingService {
             text = telegramTextService.handleMessage(message);
         }
 
-        log.info("Telegram command from chat {}: {}", chatId, text);
-
+        boolean privateOwner = "private".equals(chat.get("type")) && id.equals(chatId.toString())
+                && telegramAccessService.isOwnedUser(id);
         AssistantResponse assistantResponse = assistantOrchestratorService.handle(
-                new AssistantRequest(AssistantClientType.TELEGRAM, chatId.toString(), text, null)
+                new AssistantRequest(AssistantClientType.TELEGRAM, chatId.toString(), text, null,
+                        "telegram:" + update.get("update_id"), Instant.MAX, privateOwner ? id : null)
         );
 
-        sendMessageWithRetry(chatId.longValue(), assistantResponse.answer());
+        String answer = assistantResponse.answer();
+        while (answer.length() > MESSAGE_LIMIT) {
+            int end = answer.lastIndexOf('\n', MESSAGE_LIMIT);
+            if (end <= 0) {
+                end = Character.isHighSurrogate(answer.charAt(MESSAGE_LIMIT - 1)) ? MESSAGE_LIMIT - 1 : MESSAGE_LIMIT;
+            }
+            sendMessageWithRetry(chatId.longValue(), answer.substring(0, end));
+            answer = answer.substring(answer.charAt(end) == '\n' ? end + 1 : end);
+        }
+        if (!answer.isEmpty()) {
+            sendMessageWithRetry(chatId.longValue(), answer);
+        }
     }
 
     private void processUpdate(Map<String, Object> update) {
-        Number updateId = getNumber(update, "update_id");
-
-        if (updateId == null) {
-            log.warn("Telegram update has no update_id: {}", update);
-
-            return;
-        }
-
         try {
             handleUpdate(update);
         } catch (Exception exception) {
-            log.error("Telegram update processing failed, updateId={}", updateId, exception);
+            log.error("Telegram update processing failed, updateId={}", update.get("update_id"), exception);
             sendProcessingErrorSafely(update);
-        } finally {
-            /*
-             * Даже ошибочное сообщение считаем обработанным.
-             * Иначе оно навсегда заблокирует очередь.
-             */
-            offset = Math.max(offset, updateId.longValue() + 1);
         }
     }
 
@@ -164,16 +186,6 @@ public class TelegramPollingService {
 
             return true;
         }
-    }
-
-    private Number getNumber(Map<String, Object> source, String key) {
-        Object value = source.get(key);
-
-        if (value instanceof Number number) {
-            return number;
-        }
-
-        return null;
     }
 
     private void sendProcessingErrorSafely(Map<String, Object> update) {

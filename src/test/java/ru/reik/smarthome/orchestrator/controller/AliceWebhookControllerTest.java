@@ -9,6 +9,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import ru.reik.smarthome.orchestrator.dto.assistant.AssistantClientType;
+import ru.reik.smarthome.orchestrator.config.assistant.MemoryBindings;
 import ru.reik.smarthome.orchestrator.dto.assistant.AssistantRequest;
 import ru.reik.smarthome.orchestrator.dto.assistant.AssistantResponse;
 import ru.reik.smarthome.orchestrator.service.assistant.AssistantOrchestratorService;
@@ -26,7 +27,7 @@ class AliceWebhookControllerTest {
     @BeforeEach
     void setUp() {
         mvc = MockMvcBuilders.standaloneSetup(
-                new AliceWebhookController(orchestrator, "test-secret", "test-skill")
+                new AliceWebhookController(orchestrator, "test-secret", "test-skill", new MemoryBindings("1", null, "bound"))
         ).build();
     }
 
@@ -54,8 +55,22 @@ class AliceWebhookControllerTest {
 
         ArgumentCaptor<AssistantRequest> captor = ArgumentCaptor.forClass(AssistantRequest.class);
         verify(orchestrator).handle(captor.capture());
-        assertEquals(new AssistantRequest(AssistantClientType.AUDIO, "alice:test-session",
-                "Какая температура?", "alice"), captor.getValue());
+        assertEquals(new AssistantRequest(AssistantClientType.ALICE, "alice:test-session",
+                "Какая температура?", "alice", "alice:0", captor.getValue().deadline()), captor.getValue());
+    }
+
+    @Test
+    void onlyTheBoundAliceUserGetsOwnerMemory() throws Exception {
+        when(orchestrator.handle(any())).thenReturn(AssistantResponse.text("Ок"));
+        for (String id : new String[]{"bound", "another"}) {
+            String body = request("Привет").replace("\"new\":true", "\"user\":{\"user_id\":\"" + id + "\"}");
+            mvc.perform(post("/api/v1/alice-webhook/test-secret").contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isOk());
+        }
+        var requests = ArgumentCaptor.forClass(AssistantRequest.class);
+        verify(orchestrator, times(2)).handle(requests.capture());
+        assertEquals("1", requests.getAllValues().getFirst().userId());
+        assertEquals(null, requests.getAllValues().getLast().userId());
     }
 
     @Test

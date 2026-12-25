@@ -2,6 +2,7 @@ package ru.reik.smarthome.orchestrator.service.llm;
 
 import org.springframework.stereotype.Component;
 import ru.reik.smarthome.orchestrator.dto.assistant.AssistantResponse;
+import ru.reik.smarthome.orchestrator.dto.assistant.PlanType;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantActionPayload;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmEntityContext;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmPlan;
@@ -33,10 +34,14 @@ public class LlmPlanMapper {
                 .map(action -> mapAction(action, entities))
                 .toList();
 
-        return AssistantResponse.withActions(
-                normalizeAnswer(plan.answer(), actions.isEmpty()),
-                actions
-        );
+        if (actions.stream().distinct().count() != actions.size()) {
+            throw new IllegalArgumentException("Duplicate action");
+        }
+        String answer = normalizeAnswer(plan.answer(), actions.isEmpty());
+        if (plan.type() == PlanType.DRAFT) {
+            answer = "Черновик. Правило не сохранено и не запущено. " + answer;
+        }
+        return new AssistantResponse(plan.type(), answer, actions);
     }
 
     private HomeAssistantActionPayload mapAction(LlmPlan.Action planAction, List<LlmEntityContext> entities) {

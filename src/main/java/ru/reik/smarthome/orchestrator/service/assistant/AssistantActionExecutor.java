@@ -3,13 +3,12 @@ package ru.reik.smarthome.orchestrator.service.assistant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.ResourceAccessException;
-import org.springframework.web.client.RestClientException;
 import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionReport;
 import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionResult;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantActionPayload;
 import ru.reik.smarthome.orchestrator.service.homeassistant.HomeAssistantActionService;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -22,21 +21,19 @@ public class AssistantActionExecutor {
         this.homeAssistantActionService = homeAssistantActionService;
     }
 
-    public ActionExecutionReport executeAll(List<HomeAssistantActionPayload> actions) {
+    public ActionExecutionReport executeAll(List<HomeAssistantActionPayload> actions, Instant deadline) {
         List<ActionExecutionResult> results = new ArrayList<>();
 
         for (HomeAssistantActionPayload action : actions) {
-            results.add(execute(action));
+            results.add(execute(action, deadline));
         }
 
         return new ActionExecutionReport(results);
     }
 
-    public ActionExecutionResult execute(HomeAssistantActionPayload action) {
+    private ActionExecutionResult execute(HomeAssistantActionPayload action, Instant deadline) {
         try {
-            homeAssistantActionService.execute(action);
-
-            return ActionExecutionResult.success(action);
+            return homeAssistantActionService.execute(action, deadline);
         } catch (Exception exception) {
             log.error(
                     "Failed to execute Home Assistant action: {}",
@@ -44,21 +41,10 @@ public class AssistantActionExecutor {
                     exception
             );
 
-            return ActionExecutionResult.failure(action, getErrorMessage(exception));
+            boolean rejected = exception instanceof IllegalArgumentException || exception instanceof IllegalStateException;
+            return new ActionExecutionResult(action, rejected ? ActionExecutionResult.Status.REJECTED
+                    : ActionExecutionResult.Status.UNKNOWN, rejected ? exception.getMessage()
+                    : "Результат команды неизвестен.", null, null);
         }
-    }
-
-    private String getErrorMessage(Exception exception) {
-        if (exception instanceof ResourceAccessException) {
-            return "Результат команды неизвестен: Home Assistant не подтвердил приём.";
-        }
-        if (exception instanceof RestClientException) {
-            return "Home Assistant вернул ошибку при отправке команды.";
-        }
-        if (exception instanceof IllegalArgumentException || exception instanceof IllegalStateException) {
-            return exception.getMessage();
-        }
-
-        return "Не удалось подтвердить результат команды.";
     }
 }

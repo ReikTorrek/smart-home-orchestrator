@@ -35,7 +35,10 @@ public class TelegramRegisterCommandService {
         List<TelegramBotCommand> commands = List.of(
                 new TelegramBotCommand("ha_entities", "Сущности"),
                 new TelegramBotCommand("ha_do", "Выполнить команду"),
-                new TelegramBotCommand("ha_refresh", "Обновить сущности")
+                new TelegramBotCommand("ha_refresh", "Обновить сущности"),
+                new TelegramBotCommand("memory", "Личные алиасы и предпочтения"),
+                new TelegramBotCommand("rule", "Правила, подтверждение и история запусков"),
+                new TelegramBotCommand("clear_conversation", "Очистить историю диалога")
         );
 
         telegramClient.registerCommands(commands, 0);

@@ -19,6 +19,10 @@ speech-to-text:
   api-key: "${STT_API_KEY}"
 
 assistant:
+  memory:
+    owner-id: "${telegram.bot.owner-id}"
+    voice-token: "${ASSISTANT_OWNER_TOKEN:}"
+    alice-user-id: "${ALICE_OWNER_USER_ID:}"
   context:
     time-zone: "${ASSISTANT_TIME_ZONE:Europe/Moscow}"
   api:
@@ -170,3 +174,13 @@ external-proxy:
 alice:
   webhook-secret: "${ALICE_WEBHOOK_SECRET}"
   skill-id: "${ALICE_SKILL_ID}"
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!postgres"
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
+      - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration

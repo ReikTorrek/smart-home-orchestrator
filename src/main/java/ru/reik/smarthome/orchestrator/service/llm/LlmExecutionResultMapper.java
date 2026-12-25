@@ -2,7 +2,9 @@ package ru.reik.smarthome.orchestrator.service.llm;
 
 import org.springframework.stereotype.Component;
 import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionReport;
+import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionResult;
 import ru.reik.smarthome.orchestrator.dto.llm.LlmExecutionResult;
+import ru.reik.smarthome.orchestrator.dto.llm.LlmExecutionResult.Status;
 
 import java.util.List;
 
@@ -13,8 +15,11 @@ public class LlmExecutionResultMapper {
                 .map(result -> new LlmExecutionResult.ActionResult(
                         result.payload().entityId(),
                         result.payload().actionCode(),
+                        result.status(),
                         result.success(),
-                        result.error()
+                        result.error(),
+                        result.before(),
+                        result.after()
                 ))
                 .toList();
 
@@ -26,21 +31,22 @@ public class LlmExecutionResultMapper {
         );
     }
 
-    private String resolveStatus(
+    private Status resolveStatus(
             ActionExecutionReport report
     ) {
         if (report.results().isEmpty()) {
-            return "NO_ACTIONS";
+            return Status.NO_ACTIONS;
         }
 
         if (report.isSuccessful()) {
-            return "SUCCESS";
+            return Status.SUCCESS;
         }
 
         if (report.hasSuccesses()) {
-            return "PARTIAL_SUCCESS";
+            return Status.PARTIAL_SUCCESS;
         }
 
-        return "FAILURE";
+        return report.results().stream().anyMatch(result -> result.status() == ActionExecutionResult.Status.UNKNOWN)
+                ? Status.UNKNOWN : Status.FAILURE;
     }
 }

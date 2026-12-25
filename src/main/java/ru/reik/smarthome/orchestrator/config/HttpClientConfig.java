@@ -38,6 +38,7 @@ public class HttpClientConfig {
     @Qualifier("homeAssistantClient")
     public RestClient homeAssistantRestClient(HomeAssistantProperties homeAssistantProperties) {
         return RestClient.builder()
+                .requestFactory(requestFactory(3, 10))
                 .baseUrl(homeAssistantProperties.baseUrl())
                 .defaultHeaders(headers -> {
                     headers.setBearerAuth(homeAssistantProperties.longLivedToken());
@@ -49,10 +50,7 @@ public class HttpClientConfig {
     @Bean
     @Qualifier("homeAssistantTemplateRestClient")
     public RestClient homeAssistantTemplateRestClient(@Qualifier("homeAssistantClient") RestClient homeAssistantClient) {
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(Duration.ofSeconds(3));
-        factory.setReadTimeout(Duration.ofSeconds(5));
-        return homeAssistantClient.mutate().requestFactory(factory).build();
+        return homeAssistantClient.mutate().requestFactory(requestFactory(3, 5)).build();
     }
 
     @Bean
@@ -72,6 +70,7 @@ public class HttpClientConfig {
     @Qualifier("speechToTextRestClient")
     public RestClient speechToTextRestClient(SpeechToTextProperties speechToTextProperties) {
         return RestClient.builder()
+                .requestFactory(requestFactory(10, 60))
                 .baseUrl(speechToTextProperties.baseUrl())
                 .defaultHeaders(headers -> {
                     headers.set("X-API-Key", speechToTextProperties.apiKey());
@@ -80,10 +79,15 @@ public class HttpClientConfig {
                 .build();
     }
 
-    private SimpleClientHttpRequestFactory createExternalRequestFactory(ExternalProxyProperties proxyProperties) {
+    private SimpleClientHttpRequestFactory requestFactory(int connectSeconds, int readSeconds) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(Duration.ofSeconds(10));
-        factory.setReadTimeout(Duration.ofSeconds(60));
+        factory.setConnectTimeout(Duration.ofSeconds(connectSeconds));
+        factory.setReadTimeout(Duration.ofSeconds(readSeconds));
+        return factory;
+    }
+
+    private SimpleClientHttpRequestFactory createExternalRequestFactory(ExternalProxyProperties proxyProperties) {
+        SimpleClientHttpRequestFactory factory = requestFactory(10, 60);
 
         if (proxyProperties.enabled()) {
             InetSocketAddress address = new InetSocketAddress(proxyProperties.host(), proxyProperties.port());

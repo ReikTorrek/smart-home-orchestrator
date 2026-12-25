@@ -8,14 +8,15 @@ import org.springframework.security.config.annotation.web.configurers.AbstractHt
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import ru.reik.smarthome.orchestrator.config.assistant.AssistantApiProperties;
+import ru.reik.smarthome.orchestrator.config.assistant.MemoryBindings;
 import ru.reik.smarthome.orchestrator.security.AssistantApiTokenFilter;
 
 @Configuration
 public class SecurityConfig {
 
     @Bean
-    public AssistantApiTokenFilter assistantApiTokenFilter(AssistantApiProperties properties) {
-        return new AssistantApiTokenFilter(properties);
+    public AssistantApiTokenFilter assistantApiTokenFilter(AssistantApiProperties properties, MemoryBindings bindings) {
+        return new AssistantApiTokenFilter(properties, bindings);
     }
 
     @Bean

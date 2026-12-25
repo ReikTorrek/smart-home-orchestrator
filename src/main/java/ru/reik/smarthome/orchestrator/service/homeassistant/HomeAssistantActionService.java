@@ -1,14 +1,20 @@
 package ru.reik.smarthome.orchestrator.service.homeassistant;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
 import ru.reik.smarthome.orchestrator.client.HomeAssistantClient;
+import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionResult.Status;
+import ru.reik.smarthome.orchestrator.dto.assistant.ActionExecutionResult;
+import ru.reik.smarthome.orchestrator.dto.homeassistant.DeviceSnapshot;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantActionPayload;
 import ru.reik.smarthome.orchestrator.dto.homeassistant.HomeAssistantState;
 import ru.reik.smarthome.orchestrator.dto.smarthome.SmartHomeAction;
 import ru.reik.smarthome.orchestrator.dto.smarthome.SmartHomeEntity;
 import ru.reik.smarthome.orchestrator.service.CatalogService;
 
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -17,18 +23,22 @@ public class HomeAssistantActionService {
     private final HomeAssistantClient homeAssistantClient;
     private final CatalogService catalogService;
     private final HomeAssistantActionValidator actionValidator;
+    private final MeterRegistry metrics;
 
     public HomeAssistantActionService(
             HomeAssistantClient homeAssistantClient,
             CatalogService catalogService,
-            HomeAssistantActionValidator actionValidator
+            HomeAssistantActionValidator actionValidator,
+            MeterRegistry metrics
     ) {
         this.homeAssistantClient = homeAssistantClient;
         this.catalogService = catalogService;
         this.actionValidator = actionValidator;
+        this.metrics = metrics;
     }
 
-    public void execute(HomeAssistantActionPayload payload) {
+    public ActionExecutionResult execute(HomeAssistantActionPayload payload, Instant deadline) {
+        checkDeadline(deadline);
         SmartHomeEntity entity = catalogService.getEntities().stream()
                 .filter(item -> item.entityId().equals(payload.entityId()))
                 .findFirst()
@@ -44,27 +54,73 @@ public class HomeAssistantActionService {
                 .orElseThrow(() -> new IllegalArgumentException("Действие '%s' недоступно для %s".formatted(payload.actionCode(), payload.entityId())));
 
         actionValidator.validate(action, payload.parameters());
-        checkCurrentState(payload);
-        Map<String, Object> requestBody = new HashMap<>();
-
-        if (action.defaultPayload() != null) {
-            requestBody.putAll(action.defaultPayload());
-        }
-
+        HomeAssistantState before = checkCurrentState(payload);
+        Map<String, Object> requestBody = new HashMap<>(action.defaultPayload());
         requestBody.putAll(payload.parameters());
 
         // Устанавливаем последним, чтобы вызывающий код
         // не мог подменить целевую сущность через parameters.
         requestBody.put("entity_id", entity.entityId());
 
-        homeAssistantClient.callService(
-                action.haDomain(),
-                action.haService(),
-                requestBody
-        );
+        DeviceSnapshot initial = "scene".equals(entity.domain()) ? null : DeviceSnapshot.from(before);
+        checkDeadline(deadline);
+        try {
+            homeAssistantClient.callService(action.haDomain(), action.haService(), requestBody);
+        } catch (HttpClientErrorException exception) {
+            return new ActionExecutionResult(payload, Status.REJECTED, "Home Assistant отклонил команду.", initial, null);
+        } catch (RestClientException exception) {
+            return new ActionExecutionResult(payload, Status.UNKNOWN,
+                    "Результат команды неизвестен. Home Assistant не подтвердил приём.", initial, null);
+        }
+        if (initial == null || !Instant.now().isBefore(deadline)) {
+            return new ActionExecutionResult(payload, Status.ACCEPTED, null, initial, null);
+        }
+        return metrics.timer("assistant.stage", "stage", "verification").record(() -> verify(payload, initial));
     }
 
-    private void checkCurrentState(HomeAssistantActionPayload payload) {
+    private void checkDeadline(Instant deadline) {
+        if (!Instant.now().isBefore(deadline)) {
+            throw new IllegalStateException("Время запроса истекло. Команда не отправлена.");
+        }
+    }
+
+    private ActionExecutionResult verify(HomeAssistantActionPayload payload, DeviceSnapshot before) {
+        try {
+            HomeAssistantState after = homeAssistantClient.getState(payload.entityId()).orElse(null);
+            if (after == null || after.actionUnavailableReason() != null
+                    || (before.lastUpdated() != null && after.lastUpdated() != null
+                    && after.lastUpdated().isBefore(before.lastUpdated()))) {
+                return new ActionExecutionResult(payload, Status.UNCONFIRMED, null, before, null);
+            }
+            Status status = matches(payload, before, after) ? Status.VERIFIED : Status.UNCONFIRMED;
+            return new ActionExecutionResult(payload, status, null, before, DeviceSnapshot.from(after));
+        } catch (RuntimeException exception) {
+            // HA already acknowledged the write. A failed read must never trigger a retry.
+            return new ActionExecutionResult(payload, Status.UNCONFIRMED, null, before, null);
+        }
+    }
+
+    private boolean matches(HomeAssistantActionPayload payload, DeviceSnapshot before, HomeAssistantState after) {
+        boolean on = "on".equals(after.state());
+        boolean off = "off".equals(after.state());
+        var attributes = after.attributes();
+        var parameters = payload.parameters();
+        Number brightness = (Number) parameters.get("brightness_pct");
+        boolean brightnessMatches = brightness != null && attributes != null && attributes.brightnessPercent() != null
+                && Math.round(brightness.doubleValue()) == attributes.brightnessPercent();
+        return switch (payload.actionCode()) {
+            case "turn_on" -> on;
+            case "turn_off" -> off;
+            case "toggle" -> on && "off".equals(before.state()) || off && "on".equals(before.state());
+            case "set_brightness" -> brightness.doubleValue() == 0 ? off : on && brightnessMatches;
+            case "set_color" -> on && attributes != null && parameters.get("rgb_color").equals(attributes.rgbColor())
+                    && (brightness == null || brightnessMatches);
+            case "set_effect" -> on && attributes != null && parameters.get("effect").equals(attributes.effect());
+            default -> false;
+        };
+    }
+
+    private HomeAssistantState checkCurrentState(HomeAssistantActionPayload payload) {
         HomeAssistantState state;
         try {
             state = homeAssistantClient.getState(payload.entityId()).orElseThrow(
@@ -85,5 +141,6 @@ public class HomeAssistantActionService {
                 throw new IllegalArgumentException("Яркость устройства изменилась во время подготовки команды.");
             }
         }
+        return state;
     }
 }
